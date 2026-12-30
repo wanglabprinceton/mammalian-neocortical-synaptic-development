@@ -53,3 +53,15 @@ rsconnect/
 src/*.o
 src/*.so
 src/*.dll
+
+# Generated analysis outputs
+Data/derived/
+Figures/generated/
+Sensitivity_human_shrinkage/
+
+# Python cache files
+__pycache__/
+*.pyc
+
+# macOS system files
+.DS_Store
