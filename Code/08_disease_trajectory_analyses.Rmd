@@ -1,0 +1,3409 @@
+---
+title: "Disease-associated neocortical synaptic trajectories"
+author: "Esra Sefik"
+date: "2026-12-30"
+output: html_document
+---
+
+## Purpose
+
+Quantify synaptic density alterations in human autism and schizophrenia relative to matched within-study controls and the normative human developmental trajectory. Assess overall deviations, age dependence, age-specific normative percentiles and distributional separation using weighted ROC analysis. The rodent sections compare experimental-model observations with matched within-study controls and species-specific normative trajectories, harmonize experimental-model identities, and assess overall deviations across risk categories, developmental age dependence across consolidated model groups, and dispersion relative to human disease and age-matched normative rodent observations. The notebook also generates figure components using native R graphics.
+
+## Required inputs
+
+- `Data/source/data_aggr8.csv` — frozen observations.
+- `Data/source/human_control_dataset_map.csv` — reviewed human disease–control dataset pairings.
+- `Data/source/rodent_control_dataset_map.csv` — reviewed rodent disease–control dataset pairings.
+- `Data/source/rodent_model_dataset_map.csv` — study-specific and original 33-group rodent model identities.
+- `Data/source/rodent_model_harmonization_map.csv` — reviewed mapping of the 33 original groups to 33 specific model groups and 24 biological families (25 category-family strata).
+- `Data/derived/normative_alignment/BySpecies_mmnorm.csv` — script 03.
+- `Data/derived/normative_landmarks/human_gam_bundle.rds` — script 04.
+- `Data/derived/normative_landmarks/Figure2_model_fits.rds` — frozen species-specific GAMs from script 04.
+- `Data/derived/normative_landmarks/Figure2_plot_data.rds` — script 04.
+
+## Generated outputs
+
+Observation-level deviations, control-reference mapping, descriptive summaries, agreement statistics, regression results and prediction curves, normative percentiles and weighted tertile proportions, weighted ROC coordinates, conditional normative-reference uncertainty summaries, in-sample calibration and session information in `Data/derived/disease_trajectories/`. Figure 5e–h and Figure S13 are generated as editable vector PDF components in `Figures/generated/Figure 5 components/` by Section 6. Section 7 saves rodent observation-level within-study deviations, the contributing control observation map, disease/risk-category and model-group summaries, and session information in the same derived-data directory. Section 8 saves rodent normative deviations, alignment-replay diagnostics, category and model summaries, and reference agreement. Section 9 saves rodent predictive percentiles, calibration diagnostics, and summaries with and without non-positive original-unit normative references. Section 10 saves the harmonized observation table, classification inventory, counts and model/family summaries, preserving the original classification. Section 11 saves overall-deviation tests and consolidated model-group age tests with separate FDR adjustments (Table S29). Section 12 saves primary magnitude results, category- and consolidated-model summaries (Tables S27b,d and S28), model-balanced weighting sensitivity and descriptive dataset-age means. Section 13 generates Figure 5i–k (rodent synaptic density, weighted mean deviations and model-level directions, and consolidated model-specific phenotypes) and the supplementary reference-agreement plot (Figure S14). Section 14 saves the four reported exploratory dispersion contrasts (Table S27c) and diagnostic comparisons.
+
+## Running this script
+
+Run after scripts 03 and 04. Execute the sections in order. Existing outputs with matching filenames are overwritten. The human analyses use the frozen normative model without refitting it. Sections 7–9 implement rodent within-study and normative reference comparisons, predictive percentiles, and the non-positive-reference sensitivity analysis without refitting the normative GAMs. Section 10 adds the final model harmonization and recalculates only model-level weights. Section 11 runs the publication-level overall-deviation bootstrap and publication–species–age-block age tests. Section 12 reads outputs and calculates the final descriptive and weighting-sensitivity statistics. To regenerate figures from existing analysis outputs, execute Section 1 (setup), Section 6, and Section 13 without rerunning the model-fitting and bootstrap sections. The schematic and metadata panels of Figure 5a–d and the final multipanel assembly are prepared separately. Section 14 performs the exploratory dispersion comparisons using the archived GAMs. Figures in Section 13 use native R grid graphics and Cairo devices; no Python installation is required for this notebook. Use PDF for editable figure text in Illustrator.
+
+## 1. Setup and frozen inputs
+
+```{r setup}
+# Install required packages manually if missing.
+# install.packages(c("here", "knitr", "rmarkdown", "mgcv"))
+required_packages <- c("here", "knitr", "mgcv")
+stopifnot(all(vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)))
+
+# Locate the project using the repository-relative notebook path.
+notebook <- "08_disease_trajectory_analyses.Rmd"
+tryCatch(here::i_am(file.path("CODE", notebook)),
+         error = function(e) here::i_am(file.path("Code", notebook)))
+project_root <- here::here()
+required_inputs <- c(
+  "Data/source/data_aggr8.csv",
+  "Data/source/human_control_dataset_map.csv",
+  "Data/source/rodent_control_dataset_map.csv",
+  "Data/source/rodent_model_dataset_map.csv",
+  "Data/source/rodent_model_harmonization_map.csv",
+  "Data/derived/normative_alignment/BySpecies_mmnorm.csv",
+  "Data/derived/normative_landmarks/human_gam_bundle.rds",
+  "Data/derived/normative_landmarks/Figure2_model_fits.rds",
+  "Data/derived/normative_landmarks/Figure2_plot_data.rds"
+)
+stopifnot(all(file.exists(file.path(project_root, required_inputs))))
+format_mean_deviation <- function(estimate, p) {
+  stopifnot(all(is.finite(estimate)), all(is.finite(p)), all(p >= 0 & p <= 1))
+  stars <- ifelse(p <= .001, "***",
+                  ifelse(p <= .01, "**", ifelse(p <= .05, "*", "")))
+  paste0(sprintf("%+.1f%%", estimate), stars)
+}
+sessionInfo()
+```
+
+## 2. Human disease: within-study control comparisons
+
+Estimate age-specific control references using exact-age means, interpolation or nearest sampled ages. Summarize percentage deviations using hierarchical weights.
+
+```{r 08a-analysis}
+run_human_within_study <- function(project_root = ".") {
+  source_dir <- file.path(project_root, "Data", "source")
+  out_dir <- file.path(project_root, "Data", "derived", "disease_trajectories")
+  read <- function(dir, name) read.csv(file.path(dir, name),
+                                      stringsAsFactors = FALSE)
+  db <- read(source_dir, "data_aggr8.csv")
+  ds <- read(source_dir, "human_control_dataset_map.csv")
+  stopifnot(!anyDuplicated(db$id), !anyDuplicated(ds$disease_dataset_id),
+            nrow(ds) == 12)
+  d <- db[db$dataset_id %in% ds$disease_dataset_id, ]
+  d <- d[order(d$id), ]
+  stopifnot(nrow(d) == 150, all(d$species_short == "human"),
+            sum(d$group_stand == "autism") == 20,
+            sum(d$group_stand == "schizophrenia") == 130)
+
+  # Uniform rule for every disease observation: mean of controls at
+  # exact age, interpolation between age means, or nearest endpoint mean.
+  # Interpolation is linear in conceptional age (days), NOT log age.
+  # Each contributing control observation receives its explicit weight.
+  maps <- observations <- vector("list", nrow(d))
+  for (i in seq_len(nrow(d))) {
+    r <- d[i, ]
+    dm <- ds[ds$disease_dataset_id == r$dataset_id, ]
+    ctrl <- db[db$dataset_id == dm$control_dataset_id, ]
+    stopifnot(nrow(dm) == 1, nrow(ctrl) > 0,
+              r$study_id == dm$study_id, r$study == dm$study,
+              r$group_stand == dm$group_stand,
+              all(ctrl$species_short == "human"),
+              all(ctrl$group_stand == "typical_development"),
+              all(ctrl$study_id == r$study_id),
+              all(ctrl$outcome_measure_stand == r$outcome_measure_stand),
+              is.finite(r$outcome_value_stand),
+              all(is.finite(ctrl$outcome_value_stand)))
+    age <- r$conceptional_age_in_days
+    ages <- sort(unique(ctrl$conceptional_age_in_days))
+    stopifnot(length(ages) > 0, is.finite(age))
+    if (age %in% ages) {
+      lo <- hi <- age
+      method <- "exact_age"
+    } else if (age < min(ages) || age > max(ages)) {
+      lo <- hi <- if (age < min(ages)) min(ages) else max(ages)
+      method <- "nearest_boundary"
+    } else {
+      lo <- max(ages[ages < age])
+      hi <- min(ages[ages > age])
+      method <- "interpolated"
+    }
+    lower <- ctrl[ctrl$conceptional_age_in_days == lo, ]
+    if (lo == hi) {
+      selected <- lower
+      w <- rep(1/nrow(lower), nrow(lower))
+    } else {
+      upper <- ctrl[ctrl$conceptional_age_in_days == hi, ]
+      f <- (age - lo)/(hi - lo)
+      selected <- rbind(lower, upper)
+      w <- c(rep((1-f)/nrow(lower), nrow(lower)),
+             rep(f/nrow(upper), nrow(upper)))
+    }
+    stopifnot(length(w) == nrow(selected), all(w > 0),
+              abs(sum(w) - 1) < 1e-12)
+    ref <- sum(w * selected$outcome_value_stand)
+    stopifnot(is.finite(ref), ref > 0)
+    maps[[i]] <- data.frame(
+      disease_observation_id = r$id, disease_dataset_id = r$dataset_id,
+      control_observation_id = selected$id,
+      control_dataset_id = dm$control_dataset_id,
+      comparison_method = method, control_weight = w)
+    observations[[i]] <- data.frame(
+      disease_observation_id = r$id, disease_dataset_id = r$dataset_id,
+      control_dataset_id = dm$control_dataset_id, study_id = r$study_id,
+      study = r$study, group_stand = r$group_stand,
+      conceptional_age_in_days = age,
+      age_gestational_periods = age/r$gestational_period_in_days,
+      outcome_measure_stand = r$outcome_measure_stand,
+      comparison_method = method, control_age_lower = lo,
+      control_age_upper = hi, n_control_observations = nrow(selected),
+      boundary_comparison = as.integer(method == "nearest_boundary"),
+      disease_value = r$outcome_value_stand, control_reference = ref,
+      percent_difference = 100*(r$outcome_value_stand/ref - 1))
+  }
+
+  # Sort the control contributor map for reproducible output.
+  order_map <- function(x) {
+    x <- x[order(x$disease_observation_id, x$control_observation_id), ]
+    rownames(x) <- NULL
+    x
+  }
+  map <- order_map(do.call(rbind, maps))
+  z <- do.call(rbind, observations)
+  stopifnot(sum(z$boundary_comparison) == 13,
+            sum(z$comparison_method == "exact_age") == 50,
+            sum(z$comparison_method == "interpolated") == 87)
+
+  # Equal total weight per publication; equal dataset weight within each
+  # publication; equal observation weight within each dataset, by disorder.
+  z$hierarchical_weight <- NA_real_
+  weighted_median <- function(x, w) {
+    o <- order(x)
+    x <- x[o]; w <- w[o]/sum(w)
+    cw <- cumsum(w)
+    k <- which(cw >= 0.5 - 1e-12)[1]
+    if (abs(cw[k] - 0.5) <= 1e-12 && k < length(x))
+      return(mean(x[c(k, k+1)]))
+    x[k]
+  }
+  stats <- list()
+  for (group in sort(unique(z$group_stand))) {
+    ii <- which(z$group_stand == group)
+    g <- z[ii, ]
+    studies <- unique(g$study_id)
+    for (s in studies) {
+      jj <- ii[g$study_id == s]
+      datasets <- unique(z$disease_dataset_id[jj])
+      for (dsid in datasets) {
+        kk <- jj[z$disease_dataset_id[jj] == dsid]
+        z$hierarchical_weight[kk] <- 1/(length(studies)*length(datasets)*length(kk))
+      }
+    }
+    stopifnot(abs(sum(z$hierarchical_weight[ii])-1) < 1e-12,
+              all(abs(tapply(z$hierarchical_weight[ii], g$study_id, sum) -
+                        1/length(studies)) < 1e-12))
+    x <- g$percent_difference
+    w <- z$hierarchical_weight[ii]
+    med <- weighted_median(x, w)
+    above <- 100*sum(w[x > 0])
+    below <- 100*sum(w[x < 0])
+    stats[[length(stats)+1L]] <- data.frame(
+      group_stand = group, weighting = "hierarchical",
+      n_observations = length(x), percent_above = above,
+      percent_below = below, percent_equal = 100*sum(w[x == 0]),
+      percent_opposite_direction = if (group == "autism") below else above,
+      median_percent_difference = med,
+      scaled_mad_pp = 1.4826*weighted_median(abs(x-med), w))
+  }
+  summary <- do.call(rbind, stats)
+  dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  write.csv(map, file.path(out_dir, "human_control_reference_map_recomputed.csv"),
+            row.names = FALSE)
+  write.csv(z, file.path(out_dir, "human_within_study_observations.csv"),
+            row.names = FALSE)
+  write.csv(summary, file.path(out_dir, "human_within_study_summary.csv"),
+            row.names = FALSE)
+  writeLines(capture.output(sessionInfo()), file.path(out_dir, "human_within_study_sessionInfo.txt"))
+  print(summary)
+  message("Computed all 150 observations; internal consistency checks passed.")
+  invisible(list(observations = z, summary = summary, control_map = map))
+}
+
+run_human_within_study(project_root = project_root)
+```
+
+## 3. Human disease: normative reference and agreement
+
+Apply control-derived alignment and source-specific adjustments and compare the two reference approaches.
+
+```{r 08b-analysis}
+run_human_normative_reference <- function(project_root = ".") {
+  if (!requireNamespace("mgcv", quietly = TRUE)) stop("Install mgcv first.")
+  data_dir <- file.path(project_root, "Data")
+  src <- file.path(data_dir, "source")
+  derived <- file.path(data_dir, "derived")
+  model_dir <- file.path(derived, "normative_landmarks")
+  output_dir <- file.path(derived, "disease_trajectories")
+  read <- function(dir, name) read.csv(file.path(dir, name), stringsAsFactors = FALSE)
+  db <- read(src, "data_aggr8.csv")
+  map <- read(src, "human_control_dataset_map.csv")
+  alignment <- read(file.path(derived, "normative_alignment"), "BySpecies_mmnorm.csv")
+  bundle <- readRDS(file.path(model_dir, "human_gam_bundle.rds"))
+  plot_data <- readRDS(file.path(model_dir, "Figure2_plot_data.rds"))
+  fit <- bundle$fit
+  stopifnot(inherits(fit, "gam"), fit$family$link == "identity",
+            bundle$gestation_days == 280, bundle$primary_peak_amplitude > 0,
+            !anyDuplicated(db$id), !anyDuplicated(map$disease_dataset_id))
+  d <- db[db$dataset_id %in% map$disease_dataset_id, ]
+  d <- d[order(d$id), ]
+  stopifnot(nrow(d) == 150, all(d$species_short == "human"),
+            sum(d$group_stand == "autism") == 20,
+            sum(d$group_stand == "schizophrenia") == 130)
+  mi <- match(d$dataset_id, map$disease_dataset_id)
+  cid <- map$control_dataset_id[mi]
+  stopifnot(all(d$study_id == map$study_id[mi]),
+            all(d$group_stand == map$group_stand[mi]))
+  # Control dataset alignment T(y) is a positive affine map for all 12 human
+  # control datasets: use exactly its saved parameters on the disease values.
+  ctrl <- alignment[alignment$species_short == "human" &
+                    alignment$dataset_id %in% cid, ]
+  params <- c("dataset_id", "alignment_target_min_y", "alignment_target_max_y",
+              "normalization_source_min_y", "normalization_source_y_range",
+              "alignment_target_source", "non_full_range_amplitude_guardrail_applied",
+              "full_range_range_preservation_applied")
+  p <- unique(ctrl[, params])
+  stopifnot(!anyDuplicated(p$dataset_id),
+            setequal(p$dataset_id, unique(cid)),
+            all(p$alignment_target_source == "aggregate_overlap_min_to_aggregate_overlap_max"),
+            all(!p$non_full_range_amplitude_guardrail_applied),
+            all(!p$full_range_range_preservation_applied))
+  p <- p[match(cid, p$dataset_id),]
+  b <- (p$alignment_target_max_y-p$alignment_target_min_y)/p$normalization_source_y_range
+  stopifnot(all(is.finite(b)), all(b > 0))
+  T <- function(y) p$alignment_target_min_y+(y-p$normalization_source_min_y)*b
+  inv <- function(y) p$normalization_source_min_y+(y-p$alignment_target_min_y)/b
+
+  # Use the rounded gestational age variable employed by the original GAM;
+  # display chronological ages are maintained separately.
+  G <- d$conc_age_devby_gest_period
+  lx <- log(G)
+  mf <- fit$model
+  lookup <- unique(data.frame(dataset_id = as.character(mf$dataset_id),
+                              publication_id = as.character(mf$publication_id)))
+  stopifnot(!anyDuplicated(lookup$dataset_id))
+  pid <- lookup$publication_id[match(as.character(cid), lookup$dataset_id)]
+  stopifnot(!anyNA(pid))
+  nd <- data.frame(dataset_id = factor(as.character(cid), levels = levels(mf$dataset_id)),
+                   publication_id = factor(pid, levels = levels(mf$publication_id)),
+                   log_x = lx, log_x_c = lx-bundle$log_x_center)
+  stopifnot(!anyNA(nd$dataset_id),!anyNA(nd$publication_id))
+  # Interpolate the original population prediction DESIGN MATRIX in log age,
+  # exactly as in the archived normative mean/covariance export. The source
+  # terms are linear in log age, so interpolation leaves their value unchanged.
+  grid <- plot_data$trajectories
+  grid <- grid[as.character(grid$species_short) == "human",]
+  grid <- grid[order(grid$x),]
+  gx <- grid$x
+  stopifnot(!anyDuplicated(gx), all(lx >= min(gx)), all(lx <= max(gx)))
+  k <- pmax(1L, pmin(length(gx)-1L, findInterval(lx, gx)))
+  w <- (lx-gx[k])/(gx[k+1L]-gx[k])
+  mk <- function(x) {
+    a <- nd; a$log_x <- x; a$log_x_c <- x-bundle$log_x_center
+    predict(fit, newdata = a, type = "lpmatrix")
+  }
+  X <- mk(gx[k])*(1-w)+mk(gx[k+1L])*w
+  term_labels <- vapply(fit$smooth, function(s)s$label, character(1))
+  source_labels <- c("s(publication_id)", "s(dataset_id)",
+                     "s(log_x_c,publication_id)", "s(log_x_c,dataset_id)")
+  stopifnot(all(source_labels %in% term_labels))
+  cols <- lapply(source_labels, function(label) {
+    sm <- fit$smooth[[match(label, term_labels)]]
+    seq.int(sm$first.para, sm$last.para)
+  })
+  sc <- unlist(cols, use.names = FALSE)
+  stopifnot(max(abs(X[, sc, drop = FALSE]-mk(lx)[, sc, drop = FALSE])) < 1e-10)
+  beta <- coef(fit)
+  u <- as.numeric(X[, sc, drop = FALSE] %*% beta[sc])
+  Xpop <- X; Xpop[, sc] <- 0
+  pop <- as.numeric(Xpop %*% beta)
+  conditional <- as.numeric(X %*% beta)
+  stopifnot(max(abs(conditional-pop-u)) < 1e-10)
+  # Explicitly verify match to saved Figure 2 population curve.
+  expected_pop <- approx(gx, grid$y_arb_mmnorm, xout = lx)$y
+  stopifnot(max(abs(pop-expected_pop)) < 1e-7)
+  lower <- bundle$lower_reference_y
+  amp <- bundle$primary_peak_amplitude
+  ref <- inv(conditional)
+  adjusted_display <- (T(d$outcome_value_stand)-u-lower)/amp
+  normative_display <- (pop-lower)/amp
+  delta <- adjusted_display-normative_display
+  stopifnot(all(is.finite(ref)), all(ref > 0))
+  pct <- 100*(d$outcome_value_stand/ref-1)
+  stopifnot(all(sign(delta) == sign(pct)))
+  # Explicitly record any evaluation outside the matched control's age coverage.
+  lo <- hi <- numeric(nrow(d))
+  for (j in unique(cid)) {
+    x <- mf$log_x[as.character(mf$dataset_id) == as.character(j)]
+    stopifnot(length(x) > 0)
+    lo[cid == j] <- exp(min(x)); hi[cid == j] <- exp(max(x))
+  }
+  z <- data.frame(id = d$id, dataset_id = d$dataset_id, control_dataset_id = cid,
+                  group_stand = d$group_stand, age_G = G,
+                  age_gestational_periods = d$conceptional_age_in_days/280,
+                  disease_value = d$outcome_value_stand,
+                  disease_peak_relative = adjusted_display,
+                  normative_peak_relative = normative_display,
+                  normative_reference_original_units = ref,
+                  normative_percent_difference = pct,
+                  deviation_peak_units = delta,
+                  source_effect_aligned_units = u,
+                  control_model_age_min_G = lo, control_model_age_max_G = hi,
+                  outside_control_model_age_range = G < lo-1e-10 | G > hi+1e-10,
+                  study = d$study, study_id = d$study_id)
+  stopifnot(sum(z$outside_control_model_age_range) == 13)
+  # Hierarchical weighting: equal publication, nested dataset, then observation weights.
+  z$hierarchical_weight <- NA_real_
+  weighted_median <- function(x, w) {
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    cw <- cumsum(w); k <- which(cw >= 0.5-1e-12)[1]
+    if (k < length(x) && abs(cw[k]-0.5) <= 1e-12) mean(x[c(k, k+1)]) else x[k]
+  }
+  stat <- list()
+  for (group in sort(unique(z$group_stand))) {
+    ii <- which(z$group_stand == group)
+    studies <- unique(z$study_id[ii])
+    for (s in studies) {
+      jj <- ii[z$study_id[ii] == s]; ds <- unique(z$dataset_id[jj])
+      for (j in ds) {
+        kk <- jj[z$dataset_id[jj] == j]
+        z$hierarchical_weight[kk] <- 1/(length(studies)*length(ds)*length(kk))
+      }
+    }
+    x <- z$normative_percent_difference[ii]
+    stopifnot(abs(sum(z$hierarchical_weight[ii])-1) < 1e-12)
+    w <- z$hierarchical_weight[ii]
+    m <- weighted_median(x, w)
+    stat[[length(stat)+1L]] <- data.frame(
+      group = group, weighting = "hierarchical", reference = "normative_source_adjusted",
+      n = length(x), n_above = sum(x > 0), n_below = sum(x < 0),
+      percent_above = 100*sum(w[x > 0]), percent_below = 100*sum(w[x < 0]),
+      median = m, scaled_MAD = 1.4826*weighted_median(abs(x-m), w),
+      min = min(x), max = max(x))
+  }
+  summary <- do.call(rbind, stat)
+  dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+  write.csv(z, file.path(output_dir, "human_normative_source_adjusted_observations.csv"), row.names = FALSE)
+  write.csv(summary, file.path(output_dir, "human_normative_source_adjusted_summary.csv"), row.names = FALSE)
+  writeLines(capture.output(sessionInfo()), file.path(output_dir, "human_normative_source_adjusted_sessionInfo.txt"))
+  wref <- read(output_dir, "human_within_study_observations.csv")
+  wref <- wref[match(z$id, wref$disease_observation_id),]
+  stopifnot(all(wref$disease_observation_id == z$id))
+  x <- z$normative_percent_difference; y <- wref$percent_difference
+  w <- z$hierarchical_weight * ave(z$study_id, z$group_stand, FUN = function(v) length(unique(v))) / length(unique(z$study_id))
+  stopifnot(abs(sum(w)-1) < 1e-10)
+  wrank <- function(x, w) {
+    o <- order(x); a <- x[o]; b <- w[o]; r <- cumsum(b)-b/2
+    r <- ave(r, a, FUN = function(v) mean(range(v)))
+    # Exact weighted midrank for ties, including unequal weights.
+    for (v in unique(a[duplicated(a)])) { i <- which(a == v); r[i] <- sum(b[a < v])+sum(b[i])/2 }
+    ans <- numeric(length(x)); ans[o] <- r; ans
+  }
+  rx <- wrank(x, w); ry <- wrank(y, w)
+  rx <- rx-sum(w*rx); ry <- ry-sum(w*ry)
+  esd <- function(v) 1.4826*weighted_median(abs(v-weighted_median(v, w)), w)
+  agreement <- data.frame(concordance = 100*sum(w[sign(x) == sign(y)]), median_absolute_difference = weighted_median(abs(x-y), w), spearman = sum(w*rx*ry)/sqrt(sum(w*rx^2)*sum(w*ry^2)), normative_esd = esd(x), within_study_esd = esd(y))
+  write.csv(agreement, file.path(output_dir, "human_reference_agreement.csv"), row.names = FALSE)
+  # Verify disease–control pairings and diagnostic labels across references.
+  stopifnot(all(wref$control_dataset_id == z$control_dataset_id),
+            all(wref$group_stand == z$group_stand))
+  print(agreement)
+  print(summary)
+  invisible(list(observations = z, summary = summary))
+}
+
+run_human_normative_reference(project_root = project_root)
+```
+
+## 4. Human disease: overall deviations, age dependence and normative percentiles
+
+Fit hierarchically weighted intercept-only, linear and natural cubic spline regression models. Use 50,000 wild bootstrap simulations incorporating joint GAM coefficient uncertainty. Compute Gaussian predictive percentiles, hierarchically weighted tertile proportions and in-sample control calibration. Propagate joint normative mean uncertainty into percentile summaries, median differences, tertile occupancy and weighted AUC, conditional on fixed disease observations and the original predictive scale.
+
+```{r 08c-analysis}
+# Weighted empirical AUC: ASD is the positive group; ties receive half credit.
+weighted_auc <- function(p, group, w) {
+  a <- group == "autism"; z <- group == "schizophrenia"
+  stopifnot(all(a | z), any(a), any(z), all(is.finite(p)),
+            all(is.finite(w)), all(w > 0))
+  wa <- w[a]/sum(w[a]); wz <- w[z]/sum(w[z])
+  delta <- outer(p[a], p[z], "-")
+  sum(outer(wa, wz) * ((delta > 0) + 0.5*(delta == 0)))
+}
+
+run_human_age_analysis <- function(project_root = ".", B = 50000L, seed = 20261223L) {
+  stopifnot(B >= 1000L, requireNamespace("mgcv", quietly = TRUE))
+  root <- file.path(project_root, "Data")
+  dir <- file.path(root, "derived", "disease_trajectories")
+  md <- file.path(root, "derived", "normative_landmarks")
+  read <- function(path, name) read.csv(file.path(path, name), stringsAsFactors = FALSE)
+  d <- read(dir, "human_normative_source_adjusted_observations.csv")
+  d <- d[order(d$id),]
+  w <- read(dir, "human_within_study_observations.csv")
+  w <- w[match(d$id, w$disease_observation_id),]
+  stopifnot(nrow(d) == 150L, !anyDuplicated(d$id), all(w$disease_observation_id == d$id),
+            all(w$control_dataset_id == d$control_dataset_id))
+  d$conceptional_age_in_days <- w$conceptional_age_in_days
+  bundle <- readRDS(file.path(md, "human_gam_bundle.rds"))
+  plot_data <- readRDS(file.path(md, "Figure2_plot_data.rds"))
+  fit <- bundle$fit; amp <- bundle$primary_peak_amplitude
+  stopifnot(!is.null(fit$Vc), amp > 0)
+  mf <- fit$model
+  lookup <- unique(data.frame(dataset_id = as.character(mf$dataset_id),
+                              publication_id = as.character(mf$publication_id)))
+  stopifnot(!anyDuplicated(lookup$dataset_id))
+  pid <- lookup$publication_id[match(as.character(d$control_dataset_id), lookup$dataset_id)]
+  lx <- log(d$age_G)
+  nd <- data.frame(dataset_id = factor(as.character(d$control_dataset_id), levels = levels(mf$dataset_id)),
+                   publication_id = factor(pid, levels = levels(mf$publication_id)),
+                   log_x = lx, log_x_c = lx-bundle$log_x_center)
+  stopifnot(!anyNA(nd))
+  grid <- plot_data$trajectories
+  grid <- grid[as.character(grid$species_short) == "human",]
+  gx <- sort(grid$x)
+  stopifnot(!anyDuplicated(gx), all(lx >= min(gx)), all(lx <= max(gx)))
+  i <- pmax(1L, pmin(length(gx)-1L, findInterval(lx, gx)))
+  t <- (lx-gx[i])/(gx[i+1L]-gx[i])
+  mk <- function(x) {
+    a <- nd; a$log_x <- x; a$log_x_c <- x-bundle$log_x_center
+    predict(fit, newdata = a, type = "lpmatrix")
+  }
+  # Interpolate the design matrix on the archived normative prediction grid.
+  X <- mk(gx[i])*(1-t)+mk(gx[i+1L])*t
+  labels <- vapply(fit$smooth, function(s)s$label, character(1))
+  wanted <- c("s(publication_id)", "s(dataset_id)", "s(log_x_c,publication_id)", "s(log_x_c,dataset_id)")
+  stopifnot(all(wanted %in% labels))
+  sc <- unlist(lapply(wanted, function(label) {
+    sm <- fit$smooth[[match(label, labels)]]
+    seq.int(sm$first.para, sm$last.para)
+  }), use.names = FALSE)
+  Xpop <- X; Xpop[, sc] <- 0
+  pop <- drop(Xpop%*%coef(fit)-bundle$lower_reference_y)/amp
+  stopifnot(max(abs(pop-d$normative_peak_relative)) < 1e-7)
+  V <- vcov(fit, unconditional = TRUE)
+  cov_for <- function(M) {
+    K <- (M/amp)%*%V%*%t(M/amp)
+    (K+t(K))/2
+  }
+  # Joint coefficient uncertainty for matched-source conditional predictions.
+  K <- list(conditional = cov_for(X))
+  set.seed(seed)
+  draws <- function(K) {
+    e <- eigen(K, symmetric = TRUE)
+    stopifnot(min(e$values) > -1e-10)
+    L <- sweep(e$vectors, 2, sqrt(pmax(e$values, 0)), "*")
+    L%*%matrix(rnorm(nrow(K)*B), nrow(K), B)
+  }
+  noise <- lapply(K, draws)
+  # Weighted least squares in square-root-weight transformed coordinates.
+  inv <- function(X, wt) qr.solve(X*sqrt(wt), diag(sqrt(wt)))
+  boot <- function(X, y, signs, ref, wt) {
+    P <- inv(X, wt); mu <- drop(X%*%P%*%y)
+    h <- rowSums(X*t(P))
+    e <- (y-mu)/sqrt(pmax(1-h, 1e-8))
+    mu+e*signs-ref
+  }
+  Q <- function(X, wt) qr.Q(qr(X*sqrt(wt)))
+  Fstat <- function(Y, Q0, Q1) {
+    Y <- as.matrix(Y)
+    ss <- colSums(Y^2)
+    r0 <- pmax(ss-colSums(crossprod(Q0, Y)^2), 0)
+    r1 <- pmax(ss-colSums(crossprod(Q1, Y)^2), 1e-14)
+    pmax(r0-r1, 0)/(ncol(Q1)-ncol(Q0))/(r1/(nrow(Y)-ncol(Q1)))
+  }
+  compare <- function(X0, X1, y, signs, ref, wt) {
+    q0 <- Q(X0, wt); q1 <- Q(X1, wt)
+    f <- Fstat(y*sqrt(wt), q0, q1)
+    z <- Fstat(boot(X0, y, signs, ref, wt)*sqrt(wt), q0, q1)
+    c(F = f, p = (1+sum(z >= f-1e-12))/(B+1))
+  }
+  ci <- function(x) quantile(x, c(.025, .975), names = FALSE, type = 7)
+  pred <- function(X, Xg, y, signs, ref, wt) {
+    P <- inv(X, wt); fit <- drop(Xg%*%P%*%y)
+    sim <- P%*%boot(X, y, signs, ref, wt)
+    # Evaluate one age at a time to avoid a large dense grid x B matrix.
+    band <- t(vapply(seq_len(nrow(Xg)), function(j) ci(drop(Xg[j,, drop = FALSE]%*%sim)), numeric(2)))
+    cbind(fit = fit, lower = band[, 1], upper = band[, 2])
+  }
+  rss <- function(X, y, wt) sum(wt*(y-drop(X%*%inv(X, wt)%*%y))^2)
+  design <- function(x, C) {
+    gg <- seq(min(x), max(x), length.out = 241)
+    knots <- quantile(x, c(0, 1/3, 2/3, 1), names = FALSE, type = 7)
+    stopifnot(all(diff(knots) > 0))
+    S <- function(t) vapply(2:4, function(j) splinefun(knots, diag(4)[, j], method = "natural")(t), numeric(length(t)))
+    Cg <- matrix(rep(colMeans(C), each = length(gg)), nrow = length(gg))
+    X <- list(C, cbind(C, x), cbind(C, S(x)))
+    Xg <- list(Cg, cbind(Cg, gg), cbind(Cg, S(gg)))
+    stopifnot(all(vapply(X, function(m) qr(m)$rank == ncol(m), logical(1))))
+    list(X = X, Xg = Xg, grid = gg, knots = knots)
+  }
+  results <- preds <- constants <- list()
+  add <- function(lst, row) c(lst, list(row))
+  for (grp in sort(unique(d$group_stand))) {
+    ii <- which(d$group_stand == grp); g <- d[ii,]; n <- nrow(g)
+    signs <- matrix(sample(c(-1, 1), n*B, replace = TRUE), n, B)
+    # Normalize weights to mean one; preserve the publication-balanced estimand.
+    wt <- g$hierarchical_weight
+    stopifnot(all(is.finite(wt)), all(wt > 0), abs(sum(wt)-1) < 1e-12)
+    wt <- n*wt/sum(wt)
+    y <- g$deviation_peak_units; m <- weighted.mean(y, wt)
+    err <- drop(crossprod(wt/sum(wt),
+      (y-m)/sqrt(pmax(1-wt/sum(wt), 1e-8))*signs-noise$conditional[ii,, drop = FALSE]))
+    limits <- m+ci(err)
+    constants <- add(constants, data.frame(group = grp, observations = n, datasets = length(unique(g$dataset_id)),
+      studies = length(unique(g$study_id)), mean_deviation = m, ci_lower = limits[1], ci_upper = limits[2],
+      p_two_sided = (1+sum(abs(err) >= abs(m)))/(B+1), simulations = B, seed = seed,
+      weighting = "hierarchical"))
+    scale <- "ln_gestational_periods"
+    adj <- FALSE
+    outcome <- "deviation_peak_units"
+    des <- design(log(g$age_G), matrix(1, n, 1))
+    X <- des$X; Xg <- des$Xg
+    ref <- noise$conditional[ii,, drop = FALSE]
+    z1 <- compare(X[[1]], X[[2]], y, signs, ref, wt)
+    z3 <- compare(X[[1]], X[[3]], y, signs, ref, wt)
+    P <- inv(X[[2]], wt)
+    slope <- drop(P%*%y)[ncol(X[[2]])]
+    limits <- ci(drop(P[ncol(X[[2]]),, drop = FALSE]%*%boot(X[[2]], y, signs, ref, wt)))
+    r0 <- rss(X[[1]], y, wt)
+    s <- pred(X[[3]], Xg[[3]], y, signs, ref, wt)
+    l <- pred(X[[2]], Xg[[2]], y, signs, ref, wt)
+    G <- exp(des$grid)
+    kg <- exp(des$knots)
+    row <- data.frame(group = grp, outcome = outcome, dataset_adjusted = adj, n = n,
+      datasets = length(unique(g$dataset_id)), studies = length(unique(g$study_id)),
+      min_postnatal_years = (min(g$conceptional_age_in_days)-280)/365,
+      max_postnatal_years = (max(g$conceptional_age_in_days)-280)/365,
+      covariance_type = "unconditional", simulations = B, seed = seed, age_df = 3,
+      slope = slope, slope_lower = limits[1], slope_upper = limits[2],
+      p_linear = unname(z1["p"]), p_any_age = unname(z3["p"]),
+      F_linear = unname(z1["F"]), F_any_age = unname(z3["F"]),
+      linear_partial_r2 = 1-rss(X[[2]], y, wt)/r0, spline_partial_r2 = 1-rss(X[[3]], y, wt)/r0,
+      rms_resid_constant = sqrt(r0/(n-ncol(X[[1]]))),
+      median_gam_SE = median(sqrt(diag(K$conditional)[ii])),
+      knots_G = paste(format(kg, digits = 9, trim = TRUE), collapse = ";"), scale = scale,
+      weighting = "hierarchical")
+    results <- add(results, row)
+    preds <- add(preds, data.frame(group = grp, outcome = outcome, dataset_adjusted = adj, scale = scale,
+      age_G = G, age_years = (G-1)*280/365, spline_fit = s[, 1], spline_lower = s[, 2], spline_upper = s[, 3],
+      linear_fit = l[, 1], linear_lower = l[, 2], linear_upper = l[, 3],
+      weighting = "hierarchical"))
+  }
+  results <- do.call(rbind, results); preds <- do.call(rbind, preds)
+  constants <- do.call(rbind, constants)
+  save <- function(x, name) write.csv(x, file.path(dir, name), row.names = FALSE)
+  save(results, "human_section2_age_model_results.csv")
+  save(preds, "human_section2_age_model_predictions.csv")
+  save(constants, "human_section2_constant_deviation_results.csv")
+  # Gaussian predictive CDF: coefficient uncertainty plus residual variance.
+  sigma <- sqrt(fit$sig2)
+  stopifnot(is.finite(sigma), sigma > 0)
+  predictive_sd <- sqrt(diag(K$conditional)+(sigma/amp)^2)
+  d$normative_percentile <- 100*pnorm(d$deviation_peak_units / predictive_sd)
+  wq <- function(x, w, p = c(.25, .5, .75)) {
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    approx(cumsum(w)-w/2, x, xout = p, rule = 2)$y
+  }
+  ps <- do.call(rbind, lapply(split(d, d$group_stand), function(g) {
+    q <- wq(g$normative_percentile, g$hierarchical_weight)
+    # Tertiles of the age-specific predictive distribution (not clinical cutoffs).
+    p <- g$normative_percentile
+    w <- g$hierarchical_weight
+    stopifnot(all(is.finite(p)), all(p >= 0 & p <= 100),
+              all(is.finite(w)), all(w >= 0), sum(w) > 0)
+    data.frame(group = g$group_stand[1], q25 = q[1], median = q[2], q75 = q[3],
+               lower_tertile_pct = 100*weighted.mean(p < 100/3, w),
+               middle_tertile_pct = 100*weighted.mean(p >= 100/3 & p <= 200/3, w),
+               upper_tertile_pct = 100*weighted.mean(p > 200/3, w))
+  }))
+  save(d, "human_normative_percentile_observations.csv")
+  save(ps, "human_normative_percentile_summary.csv")
+  # Conditional reference sensitivity: vary the fitted mean jointly, holding
+  # the original predictive scale, disease observations and weights fixed.
+  # Do not add residual noise or wild-bootstrap disease observations here.
+  group <- d$group_stand
+  weight <- d$hierarchical_weight
+  percentile_statistics <- function(p) {
+    summarize_group <- function(grp) {
+      i <- group == grp; x <- p[i]; w <- weight[i]
+      q <- wq(x, w)
+      c(q25 = q[1], median = q[2], q75 = q[3],
+        lower_tertile_pct = 100*weighted.mean(x < 100/3, w),
+        middle_tertile_pct = 100*weighted.mean(x >= 100/3 & x <= 200/3, w),
+        upper_tertile_pct = 100*weighted.mean(x > 200/3, w))
+    }
+    a <- summarize_group("autism"); z <- summarize_group("schizophrenia")
+    c(setNames(a, paste0("ASD_", names(a))),
+      setNames(z, paste0("SZ_", names(z))),
+      median_difference = unname(a["median"]-z["median"]),
+      AUC = weighted_auc(p, group, weight))
+  }
+  point <- percentile_statistics(d$normative_percentile)
+  stopifnot(isTRUE(all.equal(unname(point["ASD_median"]),
+                            ps$median[ps$group == "autism"])),
+            isTRUE(all.equal(unname(point["SZ_median"]),
+                            ps$median[ps$group == "schizophrenia"])))
+  sim <- vapply(seq_len(B), function(b) {
+    p <- 100*pnorm((d$deviation_peak_units-noise$conditional[, b])/predictive_sd)
+    percentile_statistics(p)
+  }, point)
+  limits <- t(apply(sim, 1, ci))
+  reference_ui <- data.frame(statistic = names(point), estimate = unname(point),
+    ui_lower = limits[, 1], ui_upper = limits[, 2], simulations = B, seed = seed,
+    uncertainty = "joint GAM mean uncertainty; fixed predictive scale and disease observations",
+    row.names = NULL)
+  save(reference_ui, "human_percentile_reference_uncertainty.csv")
+  print(reference_ui)
+  # In-sample calibration using fitted control observations, not external validation.
+  Xc <- predict(fit, type = "lpmatrix")
+  yc <- model.response(fit$model)
+  pc <- 100*pnorm((yc-drop(Xc%*%coef(fit)))/sqrt(rowSums((Xc%*%V)*Xc)+sigma^2))
+  cal <- data.frame(dataset_id = as.character(mf$dataset_id), publication_id = as.character(mf$publication_id), percentile = pc)
+  cs <- function(a, label) {
+    w <- 1/length(unique(a$publication_id))/ave(seq_len(nrow(a)), a$publication_id, FUN = function(i) length(unique(a$dataset_id[i])))/ave(seq_len(nrow(a)), a$publication_id, a$dataset_id, FUN = length)
+    q <- wq(a$percentile, w)
+    data.frame(group = label, n = nrow(a), q25 = q[1], median = q[2], q75 = q[3])
+  }
+  calibration <- rbind(cs(cal, "all_controls"), do.call(rbind, lapply(split(d, d$group_stand), function(g) cs(cal[cal$dataset_id %in% g$control_dataset_id,], paste0(g$group_stand[1], "_matched_controls")))))
+  # Pool matched control datasets across disorders and recompute hierarchical weights.
+  matched_controls <- cal[cal$dataset_id %in% d$control_dataset_id, ]
+  calibration <- rbind(
+    calibration,
+    cs(matched_controls, "pooled_disease_matched_controls")
+  )
+  save(calibration, "human_normative_percentile_calibration.csv")
+  writeLines(capture.output(sessionInfo()), file.path(dir, "human_section2_sessionInfo.txt"))
+  print(constants); print(results); print(ps); print(calibration)
+  invisible(list(age = results, constant = constants, percentiles = ps))
+}
+
+run_human_age_analysis(project_root = project_root, B = 50000L, seed = 20261223L)
+```
+
+## 5. Human disease: weighted ROC
+
+Use empirical normative percentiles as scores, with ASD as the positive group. Compute the weighted ROC coordinates and verify the AUC against the pairwise estimate and saved uncertainty summary. AUC measures distributional separation, not clinical diagnostic accuracy.
+
+```{r 08d-roc}
+run_human_roc <- function(project_root = ".") {
+  dir <- file.path(project_root, "Data", "derived", "disease_trajectories")
+  d <- read.csv(file.path(dir, "human_normative_percentile_observations.csv"))
+  a <- d[d$group_stand == "autism", ]; z <- d[d$group_stand == "schizophrenia", ]
+  thresholds <- c(Inf, sort(unique(d$normative_percentile), decreasing = TRUE))
+  roc <- data.frame(threshold = thresholds,
+    TPR = vapply(thresholds, function(t) weighted.mean(a$normative_percentile >= t,
+                                                       a$hierarchical_weight), numeric(1)),
+    FPR = vapply(thresholds, function(t) weighted.mean(z$normative_percentile >= t,
+                                                       z$hierarchical_weight), numeric(1)))
+  auc <- weighted_auc(d$normative_percentile, d$group_stand, d$hierarchical_weight)
+  area <- sum(diff(roc$FPR)*(head(roc$TPR, -1L)+tail(roc$TPR, -1L))/2)
+  stopifnot(abs(auc-area) < 1e-12)
+  ui <- read.csv(file.path(dir, "human_percentile_reference_uncertainty.csv"))
+  ui <- ui[ui$statistic == "AUC", ]
+  stopifnot(nrow(ui) == 1L, abs(ui$estimate-auc) < 1e-12)
+  write.csv(roc, file.path(dir, "human_weighted_roc.csv"), row.names = FALSE)
+  print(ui)
+  invisible(list(roc = roc, auc = auc))
+}
+
+run_human_roc(project_root = project_root)
+```
+
+## 6. Human disease: main-manuscript and supplementary figures
+
+Generate the editable artwork for the human panels of Figure 5 and the supplementary reference-agreement and percentile-distribution panels from the saved analysis outputs. The normative trajectory and its pointwise 95% confidence band are taken directly from Script 04 and transformed to the fixed primary-peak-relative scale. All other curves, confidence intervals, percentages and AUC values are read from Sections 2–5; no model is refitted and no bootstrap is rerun. The schematic in panel g represents a standard normal predictive distribution, not an empirical fit.
+
+The combined human row and individual panel PDFs are exported at a common physical scale for assembly on the 183 × 170 mm artboard. The final assembly and non-data illustrations are prepared in Illustrator.
+
+```{r 08e-publication-figures}
+run_human_publication_figures <- function(project_root = ".") {
+  results_dir <- file.path(project_root, "Data", "derived", "disease_trajectories")
+  model_dir <- file.path(project_root, "Data", "derived", "normative_landmarks")
+  figure_dir <- file.path(project_root, "Figures", "generated", "Figure 5 components")
+  dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+
+  read <- function(name) {
+    path <- file.path(results_dir, name)
+    if (!file.exists(path)) stop("Missing analysis output: ", path)
+    read.csv(path, stringsAsFactors = FALSE)
+  }
+  require_columns <- function(x, columns) {
+    stopifnot(all(columns %in% names(x)))
+  }
+
+  # Read analysis outputs; keep the underlying derived tables unchanged.
+  d <- read("human_normative_percentile_observations.csv")
+  w <- read("human_within_study_observations.csv")
+  agreement <- read("human_reference_agreement.csv")
+  age_predictions <- read("human_section2_age_model_predictions.csv")
+  age_results <- read("human_section2_age_model_results.csv")
+  means <- read("human_section2_constant_deviation_results.csv")
+  percentiles <- read("human_normative_percentile_summary.csv")
+  ui <- read("human_percentile_reference_uncertainty.csv")
+  roc <- read("human_weighted_roc.csv")
+
+  groups <- c("autism", "schizophrenia")
+  labels <- setNames(c("ASD", "SZ"), groups)
+  colors <- setNames(c("#E99429", "#43A1CE"), groups)
+  tertile_colors <- c("#435F6C", "#D5D5D5", "#83A783")
+  tertile_columns <- c("lower_tertile_pct", "middle_tertile_pct", "upper_tertile_pct")
+
+  require_columns(d, c("id", "group_stand", "age_G", "disease_peak_relative",
+                      "normative_peak_relative", "deviation_peak_units",
+                      "normative_percent_difference", "normative_percentile",
+                      "hierarchical_weight", "study_id"))
+  require_columns(w, c("disease_observation_id", "control_dataset_id",
+                      "group_stand", "percent_difference", "hierarchical_weight"))
+  require_columns(age_predictions, c("group", "age_G", "linear_fit",
+                                    "linear_lower", "linear_upper"))
+  require_columns(age_results, c("group", "p_linear"))
+  require_columns(means, c("group", "mean_deviation", "ci_lower", "ci_upper", "p_two_sided"))
+  require_columns(percentiles, c("group", "median", tertile_columns))
+  require_columns(ui, c("statistic", "estimate", "ui_lower", "ui_upper"))
+  require_columns(agreement, c("concordance", "median_absolute_difference", "spearman"))
+
+  stopifnot(nrow(d) == 150L, !anyDuplicated(d$id),
+            sum(d$group_stand == groups[1]) == 20L,
+            sum(d$group_stand == groups[2]) == 130L,
+            setequal(d$group_stand, groups),
+            all(is.finite(d$age_G)), all(d$age_G > 0),
+            all(is.finite(d$disease_peak_relative)),
+            all(is.finite(d$normative_peak_relative)),
+            all(is.finite(d$hierarchical_weight)), all(d$hierarchical_weight > 0),
+            all(is.finite(d$normative_percentile)),
+            all(d$normative_percentile >= 0 & d$normative_percentile <= 100))
+  w <- w[match(d$id, w$disease_observation_id), , drop = FALSE]
+  stopifnot(all(w$disease_observation_id == d$id),
+            all(w$control_dataset_id == d$control_dataset_id),
+            all(w$group_stand == d$group_stand),
+            max(abs(w$hierarchical_weight - d$hierarchical_weight)) < 1e-10,
+            nrow(agreement) == 1L)
+
+  # Use the exact archived population fit and conditional pointwise 95% CI.
+  # Script 04 excludes dataset/publication effects and uses fit +/- qnorm(.975)*SE.
+  bundle <- readRDS(file.path(model_dir, "human_gam_bundle.rds"))
+  fig2 <- readRDS(file.path(model_dir, "Figure2_plot_data.rds"))
+  lower <- bundle$lower_reference_y
+  amp <- bundle$primary_peak_amplitude
+  gestation_days <- bundle$gestation_days
+  stopifnot(is.finite(lower), is.finite(amp), amp > 0, gestation_days == 280)
+  g <- fig2$trajectories
+  require_columns(g, c("species_short", "x", "y_arb_mmnorm", "se", "lwr", "upr"))
+  g <- g[as.character(g$species_short) == "human", , drop = FALSE]
+  g <- g[order(g$x), , drop = FALSE]
+  stopifnot(nrow(g) > 1L, !anyDuplicated(g$x),
+            all(g$lwr <= g$y_arb_mmnorm & g$y_arb_mmnorm <= g$upr),
+            max(abs(g$lwr - (g$y_arb_mmnorm - qnorm(.975) * g$se))) < 1e-8,
+            max(abs(g$upr - (g$y_arb_mmnorm + qnorm(.975) * g$se))) < 1e-8)
+  scale_summary <- fig2$scale_summary
+  scale_summary <- scale_summary[as.character(scale_summary$species_short) == "human", ]
+  stopifnot(nrow(scale_summary) == 1L,
+            abs(scale_summary$prepeak_min_height - lower) < 1e-8,
+            abs(scale_summary$primary_peak_height - lower - amp) < 1e-8)
+  # Verify the saved normative mean against every plotted disease observation.
+  predicted <- approx(g$x, (g$y_arb_mmnorm - lower) / amp, xout = log(d$age_G))$y
+  stopifnot(!anyNA(predicted), max(abs(predicted - d$normative_peak_relative)) < 1e-7,
+            max(abs(d$disease_peak_relative - d$normative_peak_relative -
+                    d$deviation_peak_units)) < 1e-10)
+
+  # Restrict display to the specified age range, adding interpolated endpoints
+  # on the original log-age prediction grid (no extrapolation or smoothing).
+  age_limits <- c(4, 125)
+  stopifnot(all(d$age_G >= age_limits[1] & d$age_G <= age_limits[2]),
+            min(g$x) <= log(age_limits[1]), max(g$x) >= log(age_limits[2]))
+  log_grid <- sort(unique(c(log(age_limits),
+                            g$x[g$x > log(age_limits[1]) & g$x < log(age_limits[2])])))
+  curve <- data.frame(
+    age_G = exp(log_grid),
+    fit = approx(g$x, (g$y_arb_mmnorm - lower) / amp, xout = log_grid)$y,
+    lower = approx(g$x, (g$lwr - lower) / amp, xout = log_grid)$y,
+    upper = approx(g$x, (g$upr - lower) / amp, xout = log_grid)$y
+  )
+
+  # Cross-check weights, regression predictions, means, tertile occupancy and ROC.
+  for (tab in list(age_results, means, percentiles)) {
+    stopifnot(nrow(tab) == 2L, setequal(tab$group, groups), !anyDuplicated(tab$group))
+  }
+  stopifnot(setequal(age_predictions$group, groups))
+  for (group in groups) {
+    obs <- d[d$group_stand == group, ]
+    p <- age_predictions[age_predictions$group == group, ]
+    m <- means[means$group == group, ]
+    s <- percentiles[percentiles$group == group, ]
+    r <- age_results[age_results$group == group, ]
+    stopifnot(abs(sum(obs$hierarchical_weight) - 1) < 1e-10,
+              nrow(p) == 241L,
+              max(abs(range(p$age_G) - range(obs$age_G))) < 1e-7,
+              all(p$linear_lower <= p$linear_fit & p$linear_fit <= p$linear_upper),
+              is.finite(r$p_linear), r$p_linear >= 0, r$p_linear <= 1,
+              abs(weighted.mean(obs$deviation_peak_units, obs$hierarchical_weight) -
+                    m$mean_deviation) < 1e-10,
+              m$ci_lower <= m$mean_deviation, m$mean_deviation <= m$ci_upper)
+    q <- obs$normative_percentile
+    wt <- obs$hierarchical_weight
+    occupancy <- 100 * c(weighted.mean(q < 100/3, wt),
+                         weighted.mean(q >= 100/3 & q <= 200/3, wt),
+                         weighted.mean(q > 200/3, wt))
+    stopifnot(max(abs(occupancy - as.numeric(unlist(s[tertile_columns])))) < 1e-8)
+  }
+
+  require_columns(roc, c("FPR", "TPR"))
+  stopifnot(nrow(roc) > 1L, all(is.finite(roc$FPR)), all(is.finite(roc$TPR)),
+            all(diff(roc$FPR) >= -1e-12), all(diff(roc$TPR) >= -1e-12),
+            max(abs(c(roc$FPR[1], roc$TPR[1], tail(roc$FPR, 1) - 1,
+                      tail(roc$TPR, 1) - 1))) < 1e-10)
+  auc_row <- ui[ui$statistic == "AUC", , drop = FALSE]
+  auc <- sum(diff(roc$FPR) * (head(roc$TPR, -1L) + tail(roc$TPR, -1L)) / 2)
+  # Independent pairwise check reproduces the weighted ROC AUC including ties.
+  a <- d[d$group_stand == groups[1], ]
+  z <- d[d$group_stand == groups[2], ]
+  differences <- outer(a$normative_percentile, z$normative_percentile, "-")
+  pairwise_auc <- sum(outer(a$hierarchical_weight, z$hierarchical_weight) *
+                       ((differences > 0) + 0.5 * (differences == 0)))
+  stopifnot(nrow(auc_row) == 1L, abs(auc_row$estimate - auc) < 1e-10,
+            abs(pairwise_auc - auc) < 1e-10)
+  median_difference <- ui[ui$statistic == "median_difference", , drop = FALSE]
+  stopifnot(nrow(median_difference) == 1L,
+            abs(median_difference$estimate -
+                  (percentiles$median[match(groups[1], percentiles$group)] -
+                     percentiles$median[match(groups[2], percentiles$group)])) < 1e-8)
+
+  # Fixed layout, in PDF points, before uniform scaling to the Illustrator width.
+  # grid::unit("bigpts") uses exactly 72 points per inch.
+  # All individual exports share these coordinates and physical scale.
+  layout_width <- 820.8
+  layout_height <- 230
+  artboard_width_pt <- 518.74
+  artboard_height_pt <- 481.89
+  main_scale <- artboard_width_pt / layout_width
+  font <- "Arial"
+  if (!capabilities("cairo")) {
+    stop("Cairo graphics support is required to export vector PDFs with embedded fonts.")
+  }
+
+  # Basic graphic primitives with coordinates measured from the top-left.
+  # Pass the origin of a panel to draw the identical artwork on its own page.
+  canvas <- function(scale, origin = 0) {
+    X <- function(x) grid::unit((x - origin) * scale, "bigpts")
+    Y <- function(y) grid::unit(1, "npc") - grid::unit(y * scale, "bigpts")
+    gp <- function(col = "#222222", fill = NA, lwd = 0.8, lty = 1, ...) {
+      grid::gpar(col = col, fill = fill, lwd = lwd * scale, lty = lty, ...)
+    }
+    list(
+      text = function(x, y, label, size = 10, color = "#222222", bold = FALSE,
+                      just = c("centre", "centre"), rot = 0) {
+        grid::grid.text(label, X(x), Y(y), just = just, rot = rot,
+                         gp = grid::gpar(fontfamily = font, fontsize = size * scale,
+                                         fontface = if (bold) "bold" else "plain",
+                                         lineheight = 1, col = color))
+      },
+      line = function(x, y, col = "#222222", lwd = 0.8, lty = 1) {
+        grid::grid.lines(X(x), Y(y), gp = gp(col = col, lwd = lwd, lty = lty))
+      },
+      segment = function(x0, y0, x1, y1, col = "#222222", lwd = 0.8, lty = 1) {
+        grid::grid.segments(X(x0), Y(y0), X(x1), Y(y1),
+                            gp = gp(col = col, lwd = lwd, lty = lty))
+      },
+      polygon = function(x, y, fill, col = NA, lwd = 0.6) {
+        grid::grid.polygon(X(x), Y(y), gp = gp(col = col, fill = fill, lwd = lwd))
+      },
+      rect = function(x0, y0, x1, y1, fill, col = NA, lwd = 0.6) {
+        grid::grid.rect(X((x0 + x1)/2), Y((y0 + y1)/2),
+                         width = grid::unit((x1 - x0) * scale, "bigpts"),
+                         height = grid::unit((y1 - y0) * scale, "bigpts"),
+                         gp = gp(col = col, fill = fill, lwd = lwd))
+      },
+      points = function(x, y, fill, size = 3.9, alpha = 0.85, border = "white") {
+        grid::grid.points(X(x), Y(y), pch = 21,
+                           size = grid::unit(size * scale, "bigpts"),
+                           gp = gp(col = border, fill = grDevices::adjustcolor(fill, alpha.f = alpha),
+                                   lwd = 0.28))
+      }
+    )
+  }
+
+  # Map data to a fixed plotting rectangle. No jitter or nonlinear transformation
+  # is applied to synaptic densities. The age coordinate is logarithmic.
+  chart <- function(cv, left, top, width, height, xlim, ylim, log_age = FALSE) {
+    xx <- if (log_age) log(xlim) else xlim
+    x <- function(v) {
+      v <- if (log_age) log(v) else v
+      left + width * (v - xx[1]) / diff(xx)
+    }
+    y <- function(v) top + height * (ylim[2] - v) / diff(ylim)
+    list(x = x, y = y, left = left, right = left + width, top = top,
+         bottom = top + height, xlim = xlim, ylim = ylim,
+         axes = function(xticks, yticks, xlabels = as.character(xticks),
+                         ylabels = as.character(yticks), top_axis = FALSE,
+                         grid_x = FALSE, xlabel = NULL, ylabel = NULL,
+                         xlabel_size = 9.6, ylabel_size = 10.2, ylabel_offset = 37,
+                         tick_size = 10.2, xlabel_offset = 21) {
+           if (grid_x) {
+             cv$segment(x(xticks), top, x(xticks), top + height, "#DEDEDE", 0.6)
+           }
+           cv$segment(left, top, left, top + height)
+           cv$segment(left, top + height, left + width, top + height)
+           cv$segment(x(xticks), top + height, x(xticks), top + height + 3)
+           cv$text(x(xticks), top + height + 10, xlabels, size = tick_size)
+           cv$segment(left - 3, y(yticks), left, y(yticks))
+           cv$text(left - 7, y(yticks), ylabels, size = tick_size,
+                  just = c("right", "centre"))
+           if (top_axis) {
+             cv$segment(left, top, left + width, top)
+             human_years <- c(3, 5, 10, 20, 45, 80)
+             g_ticks <- 1 + human_years * 365 / gestation_days
+             keep <- g_ticks >= xlim[1] & g_ticks <= xlim[2]
+             cv$segment(x(g_ticks[keep]), top - 3, x(g_ticks[keep]), top)
+             cv$text(x(g_ticks[keep]), top - 9, paste0(human_years[keep], "y"), size = 9.5)
+           }
+           if (!is.null(xlabel)) {
+             cv$text(left + width / 2, top + height + xlabel_offset, xlabel, size = xlabel_size)
+           }
+           if (!is.null(ylabel)) {
+             cv$text(left - ylabel_offset, top + height/2, ylabel,
+                    size = ylabel_size, rot = 90)
+           }
+         },
+         ribbon = function(age, lo, hi, color) {
+           cv$polygon(c(x(age), rev(x(age))), c(y(lo), rev(y(hi))), color)
+         })
+  }
+
+  heading <- function(cv, panel, x, center, title, size = 11) {
+    cv$text(x, 14, panel, size = 13, bold = TRUE, just = c("left", "centre"))
+    cv$text(center, 15, title, size = size, bold = TRUE)
+  }
+  age_ticks <- c(4, 10, 20, 50, 100)
+  age_label <- "Age (gestational periods after conception)"
+
+  draw_e <- function(cv) {
+    heading(cv, "e", 20, 157.5, "Human synaptic density")
+    p <- chart(cv, 67, 39, 181, 154, age_limits, c(-0.72, 1.89), TRUE)
+    stopifnot(all(d$disease_peak_relative >= p$ylim[1] &
+                    d$disease_peak_relative <= p$ylim[2]))
+    p$axes(age_ticks, c(-.5, 0, .5, 1, 1.5),
+           ylabels = c("-0.5", "0.0", "0.5", "1.0", "1.5"),
+           top_axis = TRUE, grid_x = TRUE, xlabel = age_label,
+           ylabel = "Synaptic density (relative to peak)")
+    p$ribbon(curve$age_G, curve$lower, curve$upper,
+             grDevices::adjustcolor("#A5A5A5", alpha.f = .34))
+    cv$line(p$x(curve$age_G), p$y(curve$fit), lwd = 1.4)
+    # Paint SZ first and ASD in front; all 150 points retain their exact ages and values.
+    for (group in rev(groups)) {
+      z <- d[d$group_stand == group, ]
+      cv$points(p$x(z$age_G), p$y(z$disease_peak_relative), colors[group],
+               alpha = if (group == groups[1]) .90 else .80)
+    }
+    cv$text(p$x(12.5), p$y(1.40), "ASD", color = colors[groups[1]], bold = TRUE,
+           size = 11, just = c("left", "centre"))
+    cv$text(p$x(49), p$y(.18), "SZ", color = colors[groups[2]], bold = TRUE,
+           size = 11, just = c("right", "centre"))
+    cv$text(p$x(4.7), p$y(.79), "Typical\ndevelopment", size = 9.8,
+           just = c("left", "top"))
+  }
+
+  draw_f <- function(cv) {
+    heading(cv, "f", 263, 382.5, "Magnitude & age trends", 10.7)
+    p <- chart(cv, 301, 39, 163, 79, age_limits, c(-60, 60), TRUE)
+    p$axes(age_ticks, c(-60, -30, 0, 30, 60), top_axis = TRUE, grid_x = TRUE,
+           xlabel = age_label, ylabel = "Deviation (% of peak)",
+           ylabel_offset = 36, xlabel_offset = 20, tick_size = 10)
+    cv$segment(p$left, p$y(0), p$right, p$y(0), "#888888", .8, 2)
+    for (group in groups) {
+      z <- age_predictions[age_predictions$group == group, ]
+      z <- z[order(z$age_G), ]
+      stopifnot(all(100 * z$linear_lower >= p$ylim[1]),
+                all(100 * z$linear_upper <= p$ylim[2]))
+      p$ribbon(z$age_G, 100 * z$linear_lower, 100 * z$linear_upper,
+               grDevices::adjustcolor(colors[group], alpha.f = .18))
+      cv$line(p$x(z$age_G), p$y(100 * z$linear_fit), colors[group], 1.5)
+    }
+    for (j in seq_along(groups)) {
+      group <- groups[j]
+      r <- age_results[age_results$group == group, ]
+      cv$text(305, if (j == 1) 45 else 112,
+             sprintf("%s: linear P = %.3f", labels[group], r$p_linear),
+             size = 9.4, color = colors[group],
+             just = c("left", if (j == 1) "top" else "bottom"))
+    }
+    # Weighted mean deviations and their 95% confidence intervals.
+    m <- chart(cv, 319, 159, 136, 44, c(-35, 35), c(0, 1))
+    yy <- m$y(.58)
+    cv$segment(m$x(0), m$top+3, m$x(0), m$bottom, "#888888", .8, 2)
+    cv$segment(m$left, m$bottom, m$right, m$bottom)
+    ticks <- c(-30, 0, 30)
+    cv$segment(m$x(ticks), m$bottom, m$x(ticks), m$bottom+3)
+    cv$text(m$x(ticks), m$bottom+10, as.character(ticks), size = 9.5)
+    for (group in rev(groups)) {
+      z <- means[means$group == group, ]
+      estimate <- 100*z$mean_deviation
+      lo <- 100*z$ci_lower; hi <- 100*z$ci_upper
+      stopifnot(lo <= estimate, estimate <= hi, lo >= -35, hi <= 35)
+      cv$segment(m$x(lo), yy, m$x(hi), yy, colors[group], 1.45)
+      cv$segment(m$x(c(lo, hi)), yy-2.7, m$x(c(lo, hi)), yy+2.7, colors[group], 1.45)
+      cv$points(m$x(estimate), yy, colors[group], size = 4.8, alpha = 1, border = colors[group])
+      cv$text(m$x(estimate), yy-10, labels[group], color = colors[group], bold = TRUE, size = 10)
+      cv$text(m$x(estimate), yy+10, format_mean_deviation(estimate, z$p_two_sided),
+              color = colors[group], bold = TRUE, size = 9.6)
+    }
+    cv$text(387, 222, "Weighted mean deviation (% of peak)", size = 9.5)
+  }
+
+  draw_g <- function(cv) {
+    heading(cv, "g", 471, 568, "Normative tertiles")
+    cv$text(568, 34, "Normative distribution", size = 9.5)
+    p <- chart(cv, 495, 44, 146, 70, c(-3.4, 3.4), c(0, 1.06))
+    cut <- qnorm(2/3)
+    bounds <- c(-3.4, -cut, cut, 3.4)
+    density <- function(x) exp(-x^2/2)
+    for (j in 1:3) {
+      x <- seq(bounds[j], bounds[j + 1], length.out = 201)
+      cv$polygon(c(p$x(x), p$x(rev(x))),
+                c(p$y(density(x)), rep(p$y(0), length(x))), tertile_colors[j])
+    }
+    t <- seq(-3.4, 3.4, length.out = 1001)
+    cv$line(p$x(t), p$y(density(t)), lwd = 1.1)
+    cv$segment(p$x(-cut), p$y(0), p$x(-cut), p$y(density(-cut)), "#777777", .8, 3)
+    cv$segment(p$x(cut), p$y(0), p$x(cut), p$y(density(cut)), "#777777", .8, 3)
+    cv$segment(p$left, p$bottom, p$right, p$bottom)
+    cv$text(p$x(-cut) - 5, 102, "33rd", size = 8.4, color = "white", rot = 90)
+    cv$text(p$x(cut) + 5, 102, "67th", size = 8.4, rot = 90)
+    for (j in 1:3) {
+      x <- 495 + (j - 1) * 146 / 3
+      cv$rect(x, 129, x + 5, 134, tertile_colors[j])
+      cv$text(x + 8, 131.5, c("Lower", "Middle", "Upper")[j],
+             size = 9.3, just = c("left", "centre"))
+    }
+    # Stacked bars use unrounded weights; labels alone are rounded to one decimal.
+    for (j in seq_along(groups)) {
+      group <- groups[j]
+      z <- percentiles[percentiles$group == group, ]
+      v <- as.numeric(unlist(z[tertile_columns]))
+      endpoints <- 495 + c(0, cumsum(v)) * 146 / 100
+      yy <- c(159, 192)[j]
+      cv$text(491, yy, labels[group], color = colors[group], bold = TRUE,
+             size = 9.6, just = c("right", "centre"))
+      for (k in 1:3) {
+        cv$rect(endpoints[k], yy - 11, endpoints[k + 1], yy + 11,
+               tertile_colors[k], "white", .6)
+        cv$text(mean(endpoints[c(k, k + 1)]), yy, sprintf("%.1f", v[k]),
+               size = 9.2, color = if (k == 1) "white" else "black", rot = 90)
+      }
+    }
+    cv$text(568, 217, "Weighted observations (%)", size = 9.6)
+  }
+
+  draw_h <- function(cv) {
+    heading(cv, "h", 651, 740, "Separation of ASD & SZ")
+    cv$text(740, 34, "Weighted ROC curve", size = 9.5)
+    p <- chart(cv, 679, 50, 122, 143, c(0, 1), c(0, 1))
+    ticks <- c(0, .25, .50, .75, 1)
+    tick_labels <- c("0", ".25", ".50", ".75", "1")
+    cv$polygon(c(p$x(roc$FPR), p$x(rev(roc$FPR))),
+              c(p$y(roc$TPR), rep(p$y(0), nrow(roc))),
+              grDevices::adjustcolor("#9AA6AF", alpha.f = .20))
+    cv$line(p$x(c(0, 1)), p$y(c(0, 1)), "#8A8A8A", .85, 2)
+    cv$line(p$x(roc$FPR), p$y(roc$TPR), lwd = 1.7)
+    p$axes(ticks, ticks, tick_labels, tick_labels, xlabel = "SZ above threshold",
+           ylabel = "ASD above threshold", ylabel_offset = 28,
+           tick_size = 10.5, ylabel_size = 9.5, xlabel_size = 10)
+    cv$text(p$x(.63), p$y(.56), "Chance", size = 9.5, color = "#696969", rot = 52)
+    cv$text(p$x(.96), p$y(.12), sprintf("AUC = %.1f%%", 100 * auc_row$estimate),
+           size = 11, bold = TRUE, just = c("right", "bottom"))
+  }
+
+  # Export at the exact native scale, with no rasterization of paths or text.
+  # Each output is an editable component file, separate from the final Illustrator
+  # export (Figures/Figure_5.pdf).
+  save_pdf <- function(filename, width, height, draw, scale = 1, origin = 0) {
+    path <- file.path(figure_dir, filename)
+    grDevices::cairo_pdf(path, width = width * scale / 72,
+                         height = height * scale / 72, family = font,
+                         bg = "white", onefile = TRUE)
+    on.exit(grDevices::dev.off(), add = TRUE)
+    grid::grid.newpage()
+    draw(canvas(scale, origin))
+    invisible(path)
+  }
+  # Slightly overlapping empty margins around individual panels protect rotated
+  # axis labels. Only the requested panel is drawn in each export.
+  panel_specs <- list(
+    list(name = "Figure5e_human_synaptic_density.pdf", left = 0, right = 260, draw = draw_e),
+    list(name = "Figure5f_magnitude_and_age_dependence.pdf", left = 252, right = 475, draw = draw_f),
+    list(name = "Figure5g_normative_tertile_occupancy.pdf", left = 468, right = 647, draw = draw_g),
+    list(name = "Figure5h_ASD_SZ_separation.pdf", left = 643, right = layout_width, draw = draw_h)
+  )
+  files <- vapply(panel_specs, function(p) {
+    save_pdf(p$name, p$right - p$left, layout_height, p$draw,
+             scale = main_scale, origin = p$left)
+  }, character(1))
+  files <- c(files, save_pdf("Figure5_human_panels_e-h.pdf", layout_width,
+                             layout_height, function(cv) {
+                               draw_e(cv); draw_f(cv); draw_g(cv); draw_h(cv)
+                             }, scale = main_scale))
+
+  # Supplementary human figure: within-study/normative concordance and weighted ECDF.
+  # Both panels use all observations. ECDF medians are the original weighted
+  # quantile estimates, not necessarily observed step locations.
+  draw_supplement <- function(cv) {
+    cv$text(12, 16, "a", size = 12, bold = TRUE, just = c("left", "centre"))
+    cv$text(138.5, 17, "Agreement between references", size = 10.4, bold = TRUE)
+    cv$text(275, 16, "b", size = 12, bold = TRUE, just = c("left", "centre"))
+    cv$text(403.5, 17, "Normative percentile distributions", size = 10.4, bold = TRUE)
+    p <- chart(cv, 48, 43, 181, 181, c(-105, 215), c(-105, 215))
+    stopifnot(all(w$percent_difference >= -105 & w$percent_difference <= 215),
+              all(d$normative_percent_difference >= -105 &
+                    d$normative_percent_difference <= 215))
+    cv$rect(p$x(-105), p$y(215), p$x(0), p$y(0), "#E9E9E9")
+    cv$rect(p$x(0), p$y(0), p$x(215), p$y(-105), "#E9E9E9")
+    cv$line(p$x(c(-105, 215)), p$y(c(-105, 215)), "#777777", .85, 2)
+    cv$segment(p$x(0), p$top, p$x(0), p$bottom, "#777777", .7)
+    cv$segment(p$left, p$y(0), p$right, p$y(0), "#777777", .7)
+    for (group in rev(groups)) {
+      i <- d$group_stand == group
+      cv$points(p$x(w$percent_difference[i]), p$y(d$normative_percent_difference[i]),
+               colors[group], size = 3.8)
+    }
+    p$axes(c(-100, 0, 100, 200), c(-100, 0, 100, 200),
+           xlabel = "Within-study deviation (%)", ylabel = "Normative deviation (%)",
+           tick_size = 8.7, xlabel_size = 9.5, ylabel_size = 9.5,
+           ylabel_offset = 36, xlabel_offset = 23)
+    cv$text(55, 50, sprintf(paste0("Concordance: %.1f%%\n",
+                                   "Median abs. difference: %.1f pp\n",
+                                   "Weighted Spearman \u03c1: %.2f"),
+                            agreement$concordance, agreement$median_absolute_difference,
+                            agreement$spearman),
+           size = 8.5, just = c("left", "top"))
+    for (j in seq_along(groups)) {
+      x <- c(158, 195)[j]
+      cv$points(x, 216, colors[groups[j]], size = 4.5, alpha = 1)
+      cv$text(x + 5, 216, labels[groups[j]], size = 8.6, just = c("left", "centre"))
+    }
+
+    b <- chart(cv, 313, 43, 181, 181, c(0, 100), c(0, 100))
+    cv$rect(b$x(0), b$top, b$x(100/3), b$bottom, "#EBEBEB")
+    cv$rect(b$x(200/3), b$top, b$x(100), b$bottom, "#EBEBEB")
+    for (v in c(100/3, 200/3)) {
+      cv$segment(b$x(v), b$top, b$x(v), b$bottom, "#ACACAC", .7, 3)
+    }
+    cv$line(b$x(c(0, 100)), b$y(c(0, 100)), "#969696", .8, 2)
+    cv$segment(b$left, b$y(50), b$right, b$y(50), "#A0A0A0", .7, 3)
+    for (j in rev(seq_along(groups))) {
+      group <- groups[j]
+      z <- d[d$group_stand == group, ]
+      q <- aggregate(hierarchical_weight ~ normative_percentile, data = z, FUN = sum)
+      q <- q[order(q$normative_percentile), ]
+      xx <- c(0, q$normative_percentile, 100)
+      yy <- c(0, 100 * cumsum(q$hierarchical_weight) / sum(q$hierarchical_weight), 100)
+      # Right-continuous weighted empirical CDF, with ties pooled exactly.
+      step_x <- c(xx[1], rep(xx[-1], each = 2))
+      step_y <- c(rep(head(yy, -1L), each = 2), tail(yy, 1L))
+      cv$line(b$x(step_x), b$y(step_y), colors[group], 1.5)
+      median <- percentiles$median[percentiles$group == group]
+      median_ui <- ui[ui$statistic == paste0(labels[group], "_median"), ]
+      stopifnot(nrow(median_ui) == 1L, abs(median - median_ui$estimate) < 1e-8)
+      cv$segment(b$x(median), b$y(0), b$x(median), b$y(50), colors[group], .9, 3)
+      cv$text(b$x(median + if (j == 2) -2 else 2),
+             b$y(if (j == 2) 55 else 42), sprintf("%.1f", median),
+             color = colors[group], bold = TRUE, size = 9,
+             just = c(if (j == 2) "right" else "left", "centre"))
+    }
+    cv$text(b$x(6), b$y(90), "SZ", color = colors[groups[2]], bold = TRUE,
+           size = 9.3, just = c("left", "centre"))
+    cv$text(b$x(94), b$y(9), "ASD", color = colors[groups[1]], bold = TRUE,
+           size = 9.3, just = c("right", "centre"))
+    ticks <- c(0, 25, 50, 75, 100)
+    b$axes(ticks, ticks, xlabel = "Normative percentile",
+           ylabel = "Cumulative weighted observations (%)", tick_size = 8.7,
+           xlabel_size = 9.5, ylabel_size = 9.5, ylabel_offset = 36, xlabel_offset = 23)
+    cv$text(403.5, 30, sprintf("Median difference: %.1f pp (95%% UI, %.1f\u2013%.1f)",
+                              median_difference$estimate, median_difference$ui_lower,
+                              median_difference$ui_upper), size = 8.3)
+  }
+  files <- c(files, save_pdf("Supplementary_Figure_Human_ASD_SZ.pdf",
+                             artboard_width_pt, 255, draw_supplement))
+  stopifnot(all(file.exists(files)), all(file.info(files)$size > 0))
+  print(data.frame(file = basename(files), path = unname(files), row.names = NULL))
+  invisible(list(files = files, artboard_pt = c(width = artboard_width_pt,
+                                                height = artboard_height_pt),
+                 human_row_height_pt = layout_height * main_scale,
+                 normative_curve = curve))
+}
+
+run_human_publication_figures(project_root = project_root)
+```
+
+## 7. Rodent disease: within-study control comparisons
+
+Use the same age-matched control reference as for the human analyses. The reviewed control map identifies the matched control dataset; the model map identifies both the study-specific experimental model and the harmonized model group. No control dataset is subdivided. Calculate percentage differences in original standardized measurement units. Weights sum to one within each disease/risk category (equal publication, then dataset, then observation weight) and, separately, within each harmonized model group using the same hierarchy. The latter is used for model-specific descriptive analyses.
+
+```{r 08-rodent-within-study}
+run_rodent_within_study <- function(project_root = ".") {
+  src <- file.path(project_root, "Data", "source")
+  out <- file.path(project_root, "Data", "derived", "disease_trajectories")
+  read <- function(name) read.csv(file.path(src, name), stringsAsFactors = FALSE)
+  db <- read("data_aggr8.csv")
+  cm <- read("rodent_control_dataset_map.csv")
+  mm <- read("rodent_model_dataset_map.csv")
+
+  stopifnot(!anyDuplicated(db$id),
+            !anyDuplicated(cm$disease_dataset_id),
+            !anyDuplicated(mm$dataset_id),
+            nrow(cm) == 79L, nrow(mm) == 79L,
+            setequal(cm$disease_dataset_id, mm$dataset_id),
+            length(unique(cm$control_dataset_id)) == 72L,
+            length(unique(mm$study_model_id)) == 46L,
+            length(unique(mm$model_group)) == 33L,
+            length(unique(mm$study_id)) == 35L)
+  d <- db[db$dataset_id %in% cm$disease_dataset_id, ]
+  d <- d[order(d$id), ]
+  ci <- match(d$dataset_id, cm$disease_dataset_id)
+  mi <- match(d$dataset_id, mm$dataset_id)
+  stopifnot(nrow(d) == 1000L,
+            all(d$species_short %in% c("mouse", "rat")),
+            sum(d$group_stand == "autism") == 429L,
+            sum(d$group_stand == "schizophrenia") == 211L,
+            sum(d$group_stand == "autism_schizophrenia_shared_risk") == 360L,
+            sum(d$dataset_id == 436L) == 6L,
+            all(d$group_stand[d$dataset_id == 436L] == "autism_schizophrenia_shared_risk"),
+            all(d$group_stand[d$dataset_id %in% c(410L, 434L)] == "autism"),
+            all(d$study_id == cm$study_id[ci]),
+            all(d$study == cm$study[ci]),
+            all(d$group_stand == cm$group_stand[ci]),
+            all(d$study_id == mm$study_id[mi]),
+            all(d$study == mm$study[mi]),
+            all(d$species_short == mm$species_short[mi]),
+            all(d$group_stand == mm$group_stand[mi]),
+            all(is.finite(d$outcome_value_stand)),
+            all(is.finite(d$conceptional_age_in_days)),
+            all(is.finite(d$gestational_period_in_days)),
+            all(d$gestational_period_in_days > 0))
+  d$control_dataset_id <- cm$control_dataset_id[ci]
+  d$model_label <- mm$model_label[mi]
+  d$study_model_id <- mm$study_model_id[mi]
+  d$model_group <- mm$model_group[mi]
+
+  # Verify one disease/risk category per model group, and one study-specific
+  # model per publication within each harmonized model group.
+  stopifnot(all(vapply(split(d$group_stand, d$model_group),
+                       function(x) length(unique(x)) == 1L, logical(1))),
+            all(vapply(split(d$study_model_id,
+                             interaction(d$model_group, d$study_id, drop = TRUE)),
+                       function(x) length(unique(x)) == 1L, logical(1))))
+
+  # Exact-age mean; linear interpolation in conceptional days between
+  # sampled age means; nearest sampled endpoint outside the age range.
+  # Identical to the human control-reference rule.
+  maps <- observations <- vector("list", nrow(d))
+  for (i in seq_len(nrow(d))) {
+    r <- d[i, ]
+    ctrl <- db[db$dataset_id == r$control_dataset_id, ]
+    stopifnot(nrow(ctrl) > 0L,
+              all(ctrl$species_short == r$species_short),
+              all(ctrl$group_stand == "typical_development"),
+              all(ctrl$study_id == r$study_id),
+              all(ctrl$outcome_measure_stand == r$outcome_measure_stand),
+              all(is.finite(ctrl$outcome_value_stand)),
+              all(is.finite(ctrl$conceptional_age_in_days)))
+    age <- r$conceptional_age_in_days
+    ages <- sort(unique(ctrl$conceptional_age_in_days))
+    if (age %in% ages) {
+      lo <- hi <- age
+      method <- "exact_age"
+    } else if (age < min(ages) || age > max(ages)) {
+      lo <- hi <- if (age < min(ages)) min(ages) else max(ages)
+      method <- "nearest_boundary"
+    } else {
+      lo <- max(ages[ages < age])
+      hi <- min(ages[ages > age])
+      method <- "interpolated"
+    }
+    lower <- ctrl[ctrl$conceptional_age_in_days == lo, ]
+    if (lo == hi) {
+      selected <- lower
+      w <- rep(1/nrow(lower), nrow(lower))
+    } else {
+      upper <- ctrl[ctrl$conceptional_age_in_days == hi, ]
+      f <- (age - lo)/(hi - lo)
+      selected <- rbind(lower, upper)
+      w <- c(rep((1-f)/nrow(lower), nrow(lower)),
+             rep(f/nrow(upper), nrow(upper)))
+    }
+    stopifnot(length(w) == nrow(selected), all(w > 0),
+              abs(sum(w) - 1) < 1e-12)
+    ref <- sum(w * selected$outcome_value_stand)
+    stopifnot(is.finite(ref), ref > 0)
+    maps[[i]] <- data.frame(
+      disease_observation_id = r$id, disease_dataset_id = r$dataset_id,
+      control_observation_id = selected$id,
+      control_dataset_id = r$control_dataset_id,
+      comparison_method = method, control_weight = w)
+    observations[[i]] <- data.frame(
+      disease_observation_id = r$id, disease_dataset_id = r$dataset_id,
+      control_dataset_id = r$control_dataset_id,
+      study_id = r$study_id, study = r$study,
+      species_short = r$species_short, group_stand = r$group_stand,
+      model_label = r$model_label, study_model_id = r$study_model_id,
+      model_group = r$model_group,
+      conceptional_age_in_days = age,
+      postnatal_age_in_days = age-r$gestational_period_in_days,
+      age_gestational_periods = age/r$gestational_period_in_days,
+      outcome_measure_stand = r$outcome_measure_stand,
+      comparison_method = method, control_age_lower = lo,
+      control_age_upper = hi, n_control_observations = nrow(selected),
+      boundary_comparison = as.integer(method == "nearest_boundary"),
+      disease_value = r$outcome_value_stand, control_reference = ref,
+      percent_difference = 100*(r$outcome_value_stand/ref - 1))
+  }
+  map <- do.call(rbind, maps)
+  map <- map[order(map$disease_observation_id, map$control_observation_id), ]
+  rownames(map) <- NULL
+  z <- do.call(rbind, observations)
+  stopifnot(nrow(z) == nrow(d),
+            !anyDuplicated(z$disease_observation_id),
+            sum(z$comparison_method == "exact_age") == 992L,
+            sum(z$comparison_method == "interpolated") == 8L,
+            sum(z$comparison_method == "nearest_boundary") == 0L,
+            all(abs(tapply(map$control_weight, map$disease_observation_id, sum)-1) < 1e-12))
+
+  # Equal publication, equal dataset within publication, equal observation
+  # within dataset; the same rule as the human disease analysis.
+  hierarchical_weights <- function(strata) {
+    result <- rep(NA_real_, nrow(z))
+    for (g in unique(strata)) {
+      ii <- which(strata == g)
+      studies <- unique(z$study_id[ii])
+      for (s in studies) {
+        jj <- ii[z$study_id[ii] == s]
+        datasets <- unique(z$disease_dataset_id[jj])
+        for (ds in datasets) {
+          kk <- jj[z$disease_dataset_id[jj] == ds]
+          result[kk] <- 1/(length(studies)*length(datasets)*length(kk))
+        }
+      }
+      stopifnot(abs(sum(result[ii])-1) < 1e-12,
+                all(abs(tapply(result[ii], z$study_id[ii], sum) -
+                          1/length(studies)) < 1e-12))
+    }
+    stopifnot(all(is.finite(result)), all(result > 0))
+    result
+  }
+  z$hierarchical_weight <- hierarchical_weights(z$group_stand)
+  z$model_hierarchical_weight <- hierarchical_weights(z$model_group)
+  weighted_median <- function(x, w) {
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    cw <- cumsum(w); k <- which(cw >= 0.5 - 1e-12)[1]
+    if (abs(cw[k]-0.5) <= 1e-12 && k < length(x))
+      return(mean(x[c(k, k+1)]))
+    x[k]
+  }
+  summarize <- function(strata, weights, level) {
+    rows <- lapply(sort(unique(strata)), function(g) {
+      ii <- which(strata == g)
+      x <- z$percent_difference[ii]
+      w <- weights[ii]
+      med <- weighted_median(x, w)
+      data.frame(
+        summary_level = level, label = g,
+        group_stand = unique(z$group_stand[ii]),
+        n_studies = length(unique(z$study_id[ii])),
+        n_study_models = length(unique(z$study_model_id[ii])),
+        n_datasets = length(unique(z$disease_dataset_id[ii])),
+        n_observations = length(ii),
+        percent_above = 100*sum(w[x > 0]),
+        percent_below = 100*sum(w[x < 0]),
+        percent_equal = 100*sum(w[x == 0]),
+        mean_percent_difference = sum(w*x),
+        median_percent_difference = med,
+        scaled_mad_pp = 1.4826*weighted_median(abs(x-med), w))
+    })
+    do.call(rbind, rows)
+  }
+  group_summary <- summarize(z$group_stand, z$hierarchical_weight, "disease_risk_category")
+  model_summary <- summarize(z$model_group, z$model_hierarchical_weight, "model_group")
+  dir.create(out, recursive = TRUE, showWarnings = FALSE)
+  write.csv(map, file.path(out, "rodent_control_reference_map_recomputed.csv"), row.names = FALSE)
+  write.csv(z, file.path(out, "rodent_within_study_observations.csv"), row.names = FALSE)
+  write.csv(group_summary, file.path(out, "rodent_within_study_summary.csv"), row.names = FALSE)
+  write.csv(model_summary, file.path(out, "rodent_within_study_model_summary.csv"), row.names = FALSE)
+  writeLines(capture.output(sessionInfo()), file.path(out, "rodent_within_study_sessionInfo.txt"))
+  print(table(z$comparison_method))
+  print(group_summary)
+  message("Computed all 1,000 observations; internal consistency checks passed.")
+  invisible(list(observations = z, control_map = map,
+                 group_summary = group_summary, model_summary = model_summary))
+}
+
+run_rodent_within_study(project_root = project_root)
+```
+
+## 8. Rodent disease: normative trajectory comparison and reference agreement
+
+Apply the exact saved control-derived normalization, including any alignment range corrections, to each disease observation. Use the frozen mouse or rat GAM and the corresponding control dataset's publication and dataset random intercepts and age slopes. Use the same interpolation of the population design matrix and primary-peak scaling as in the human analyses. Report source-adjusted deviations in percentage of species-specific primary peak amplitude and, where the inverse-transformed expected density is positive, percentage differences relative to the age-specific expected density. Retain both disease/risk-category and model-specific hierarchical weights from Section 7.
+
+```{r 08-rodent-normative-reference}
+run_rodent_normative_reference <- function(project_root = ".") {
+  stopifnot(requireNamespace("mgcv", quietly = TRUE))
+  src <- file.path(project_root, "Data", "source")
+  derived <- file.path(project_root, "Data", "derived")
+  md <- file.path(derived, "normative_landmarks")
+  out <- file.path(derived, "disease_trajectories")
+  read <- function(dir, name) read.csv(file.path(dir, name), stringsAsFactors = FALSE)
+
+  db <- read(src, "data_aggr8.csv")
+  cm <- read(src, "rodent_control_dataset_map.csv")
+  mm <- read(src, "rodent_model_dataset_map.csv")
+  a <- read(file.path(derived, "normative_alignment"), "BySpecies_mmnorm.csv")
+  models <- readRDS(file.path(md, "Figure2_model_fits.rds"))
+  pd <- readRDS(file.path(md, "Figure2_plot_data.rds"))
+  within <- read(out, "rodent_within_study_observations.csv")
+  stopifnot(!anyDuplicated(db$id), !anyDuplicated(cm$disease_dataset_id),
+            !anyDuplicated(mm$dataset_id), setequal(cm$disease_dataset_id, mm$dataset_id),
+            nrow(cm) == 79L, length(unique(cm$control_dataset_id)) == 72L,
+            nrow(within) == 1000L, !anyDuplicated(within$disease_observation_id))
+  d <- db[db$dataset_id %in% cm$disease_dataset_id, ]
+  d <- d[order(d$id), ]
+  wi <- match(d$id, within$disease_observation_id)
+  ci <- match(d$dataset_id, cm$disease_dataset_id)
+  mi <- match(d$dataset_id, mm$dataset_id)
+  cid <- cm$control_dataset_id[ci]
+  wref <- within[wi, ]
+  stopifnot(nrow(d) == 1000L, !anyNA(wi), !anyNA(ci), !anyNA(mi),
+            all(d$species_short %in% c("mouse", "rat")),
+            all(d$study_id == cm$study_id[ci]),
+            all(d$study_id == mm$study_id[mi]),
+            all(d$group_stand == cm$group_stand[ci]),
+            all(d$id == wref$disease_observation_id),
+            all(d$dataset_id == wref$disease_dataset_id),
+            all(cid == wref$control_dataset_id),
+            all(d$species_short == wref$species_short),
+            all(d$group_stand == wref$group_stand),
+            all(mm$model_group[mi] == wref$model_group),
+            all(mm$study_model_id[mi] == wref$study_model_id),
+            all(d$conceptional_age_in_days == wref$conceptional_age_in_days),
+            all(abs(d$outcome_value_stand-wref$disease_value) <=
+                  1e-10*pmax(1, abs(d$outcome_value_stand))))
+
+  # Replay script 03's saved transformations, not just ordinary min-max
+  # mapping. The reference-centered branches' saved target endpoints and
+  # source range also encode the original positive affine mapping. When
+  # applied, amplitude guardrails rescale around a midpoint; full-range
+  # preservation rescales only values at or below the fitted peak.
+  params <- c("dataset_id", "species_short", "alignment_target_min_y",
+              "alignment_target_max_y", "normalization_source_min_y",
+              "normalization_source_y_range", "alignment_target_source",
+              "non_full_range_amplitude_guardrail_applied",
+              "non_full_range_amplitude_guardrail_scale",
+              "non_full_range_amplitude_guardrail_midpoint",
+              "full_range_range_preservation_applied",
+              "full_range_range_preservation_scale",
+              "full_range_range_preservation_peak_y")
+  aa <- a[a$dataset_id %in% unique(cid), ]
+  stopifnot(all(params %in% names(aa)), nrow(aa) == 916L,
+            all(is.finite(aa$y_orig)), all(is.finite(aa$y_arb_mmnorm)))
+  p <- unique(aa[, params])
+  stopifnot(!anyDuplicated(p$dataset_id), setequal(p$dataset_id, unique(cid)),
+            all(!is.na(p$non_full_range_amplitude_guardrail_applied)),
+            all(!is.na(p$full_range_range_preservation_applied)),
+            all(is.finite(p$normalization_source_y_range)),
+            all(p$normalization_source_y_range > 0))
+  p$alignment_base_slope <- (p$alignment_target_max_y-p$alignment_target_min_y)/
+    p$normalization_source_y_range
+  p$alignment_base_intercept <- p$alignment_target_min_y -
+    p$alignment_base_slope*p$normalization_source_min_y
+  stopifnot(all(is.finite(p$alignment_base_slope)), all(p$alignment_base_slope > 0),
+            all(is.finite(p$alignment_base_intercept)))
+
+  forward <- function(y, pp) {
+    z <- pp$alignment_target_min_y +
+      (y-pp$normalization_source_min_y)*pp$alignment_base_slope
+    ii <- which(pp$non_full_range_amplitude_guardrail_applied)
+    if (length(ii)) {
+      mid <- pp$non_full_range_amplitude_guardrail_midpoint[ii]
+      sc <- pp$non_full_range_amplitude_guardrail_scale[ii]
+      stopifnot(all(is.finite(mid)), all(is.finite(sc)), all(sc > 0))
+      z[ii] <- mid + (z[ii]-mid)*sc
+    }
+    ii <- which(pp$full_range_range_preservation_applied)
+    if (length(ii)) {
+      peak <- pp$full_range_range_preservation_peak_y[ii]
+      sc <- pp$full_range_range_preservation_scale[ii]
+      stopifnot(all(is.finite(peak)), all(is.finite(sc)), all(sc > 0))
+      z[ii] <- ifelse(z[ii] <= peak, peak-(peak-z[ii])*sc, z[ii])
+    }
+    z
+  }
+  inverse <- function(y, pp) {
+    z <- y
+    ii <- which(pp$full_range_range_preservation_applied)
+    if (length(ii)) {
+      peak <- pp$full_range_range_preservation_peak_y[ii]
+      sc <- pp$full_range_range_preservation_scale[ii]
+      z[ii] <- ifelse(z[ii] <= peak, peak-(peak-z[ii])/sc, z[ii])
+    }
+    ii <- which(pp$non_full_range_amplitude_guardrail_applied)
+    if (length(ii)) {
+      mid <- pp$non_full_range_amplitude_guardrail_midpoint[ii]
+      sc <- pp$non_full_range_amplitude_guardrail_scale[ii]
+      z[ii] <- mid+(z[ii]-mid)/sc
+    }
+    pp$normalization_source_min_y +
+      (z-pp$alignment_target_min_y)/pp$alignment_base_slope
+  }
+
+  # Validate the actual raw control observations and replay every saved
+  # aligned value. This also detects stale data or incompatible transforms.
+  raw <- db[db$dataset_id %in% unique(cid), ]
+  aa <- aa[order(aa$dataset_id, aa$conceptional_age_in_days, aa$y_orig), ]
+  raw <- raw[order(raw$dataset_id, raw$conceptional_age_in_days, raw$outcome_value_stand), ]
+  stopifnot(nrow(raw) == nrow(aa), all(raw$dataset_id == aa$dataset_id),
+            all(raw$species_short == aa$species_short),
+            all(raw$conceptional_age_in_days == aa$conceptional_age_in_days),
+            all(abs(raw$outcome_value_stand-aa$y_orig) <= 1e-10*pmax(1, abs(aa$y_orig))))
+  pa <- p[match(aa$dataset_id, p$dataset_id), ]
+  replay <- forward(aa$y_orig, pa)
+  er <- abs(replay-aa$y_arb_mmnorm)
+  stopifnot(all(is.finite(er)), max(er) < 1e-8,
+            all(abs(inverse(replay, pa)-aa$y_orig) <= 1e-8*pmax(1, abs(aa$y_orig))))
+  p$n_control_observations <- as.integer(table(factor(aa$dataset_id, levels = p$dataset_id)))
+  p$max_control_replay_error <- vapply(p$dataset_id,
+    function(j) max(er[aa$dataset_id == j]), numeric(1))
+  pp <- p[match(cid, p$dataset_id), ]
+  stopifnot(all(pp$species_short == d$species_short))
+  aligned <- forward(d$outcome_value_stand, pp)
+  stopifnot(all(is.finite(aligned)),
+            all(abs(inverse(aligned, pp)-d$outcome_value_stand) <=
+                  1e-8*pmax(1, abs(d$outcome_value_stand))))
+
+  # The model was fit on the stored, rounded gestation-normalized ages.
+  # The clinical/chronological display age is computed separately.
+  G <- d$conc_age_devby_gest_period
+  lx <- log(G)
+  stopifnot(all(is.finite(lx)))
+  pop <- u <- conditional <- lower <- amp <- age_min <- age_max <- sigma <- rep(NA_real_, nrow(d))
+  for (sp in c("mouse", "rat")) {
+    ii <- which(d$species_short == sp)
+    fit <- models$species_gam_fits[[sp]]
+    info <- models$species_model_info[as.character(models$species_model_info$species_short) == sp, ]
+    scale <- pd$scale_summary[as.character(pd$scale_summary$species_short) == sp, ]
+    stopifnot(inherits(fit, "gam"), fit$family$link == "identity",
+              nrow(info) == 1L, nrow(scale) == 1L,
+              is.finite(info$log_x_center), is.finite(scale$prepeak_min_height),
+              is.finite(scale$primary_peak_height),
+              scale$primary_peak_height > scale$prepeak_min_height)
+    mf <- fit$model
+    lookup <- unique(data.frame(dataset_id = as.character(mf$dataset_id),
+                                publication_id = as.character(mf$publication_id)))
+    stopifnot(!anyDuplicated(lookup$dataset_id))
+    pid <- lookup$publication_id[match(as.character(cid[ii]), lookup$dataset_id)]
+    stopifnot(!anyNA(pid))
+    nd <- data.frame(dataset_id = factor(as.character(cid[ii]), levels = levels(mf$dataset_id)),
+                     publication_id = factor(pid, levels = levels(mf$publication_id)),
+                     log_x = lx[ii], log_x_c = lx[ii]-info$log_x_center)
+    stopifnot(!anyNA(nd$dataset_id), !anyNA(nd$publication_id))
+    grid <- pd$trajectories[as.character(pd$trajectories$species_short) == sp, ]
+    grid <- grid[order(grid$x), ]
+    gx <- grid$x
+    stopifnot(length(gx) > 1L, !anyDuplicated(gx),
+              all(lx[ii] >= min(gx)), all(lx[ii] <= max(gx)))
+    k <- pmax(1L, pmin(length(gx)-1L, findInterval(lx[ii], gx)))
+    w <- (lx[ii]-gx[k])/(gx[k+1L]-gx[k])
+    mk <- function(x) {
+      an <- nd
+      an$log_x <- x
+      an$log_x_c <- x-info$log_x_center
+      predict(fit, newdata = an, type = "lpmatrix")
+    }
+    X <- mk(gx[k])*(1-w)+mk(gx[k+1L])*w
+    labs <- vapply(fit$smooth, function(s) s$label, character(1))
+    source_labels <- c("s(publication_id)", "s(dataset_id)",
+                       "s(log_x_c,publication_id)", "s(log_x_c,dataset_id)")
+    stopifnot(all(source_labels %in% labs))
+    sc <- unlist(lapply(source_labels, function(label) {
+      sm <- fit$smooth[[match(label, labs)]]
+      seq.int(sm$first.para, sm$last.para)
+    }), use.names = FALSE)
+    stopifnot(max(abs(X[, sc, drop = FALSE]-mk(lx[ii])[, sc, drop = FALSE])) < 1e-10)
+    beta <- coef(fit)
+    Xpop <- X
+    Xpop[, sc] <- 0
+    pop[ii] <- as.numeric(Xpop %*% beta)
+    u[ii] <- as.numeric(X[, sc, drop = FALSE] %*% beta[sc])
+    conditional[ii] <- as.numeric(X %*% beta)
+    expected_pop <- approx(gx, grid$y_arb_mmnorm, xout = lx[ii])$y
+    stopifnot(max(abs(pop[ii]-expected_pop)) < 1e-7,
+              max(abs(conditional[ii]-pop[ii]-u[ii])) < 1e-10)
+    lower[ii] <- scale$prepeak_min_height
+    amp[ii] <- scale$primary_peak_height-scale$prepeak_min_height
+    sigma[ii] <- sqrt(summary(fit)$scale)
+    for (j in unique(cid[ii])) {
+      x <- mf$log_x[as.character(mf$dataset_id) == as.character(j)]
+      stopifnot(length(x) > 0L)
+      jj <- ii[cid[ii] == j]
+      age_min[jj] <- exp(min(x)); age_max[jj] <- exp(max(x))
+    }
+  }
+  stopifnot(all(is.finite(pop)), all(is.finite(u)), all(is.finite(conditional)),
+            all(is.finite(amp)), all(amp > 0), all(is.finite(sigma)), all(sigma > 0))
+
+  ref <- inverse(conditional, pp)
+  stopifnot(all(is.finite(ref)),
+            all(abs(forward(ref, pp)-conditional) <= 1e-8*pmax(1, abs(conditional))))
+  adjusted_display <- (aligned-u-lower)/amp
+  normative_display <- (pop-lower)/amp
+  delta <- adjusted_display-normative_display
+  stopifnot(max(abs(delta-(aligned-conditional)/amp)) < 1e-10)
+
+  # As in the human analysis, the primary-peak deviation remains defined
+  # even when an inverse-transformed expected density is non-positive.
+  # The ratio-based percentage difference is undefined there and is flagged
+  # explicitly; do not divide by zero or interpret ratios to negative density.
+  pct <- rep(NA_real_, nrow(d))
+  positive_ref <- ref > 0
+  pct[positive_ref] <- 100*(d$outcome_value_stand[positive_ref]/ref[positive_ref]-1)
+  stopifnot(all(is.finite(pct[positive_ref])),
+            all(abs(delta[positive_ref]) < 1e-10 |
+                  sign(delta[positive_ref]) == sign(pct[positive_ref])))
+
+  z <- data.frame(
+    id = d$id, dataset_id = d$dataset_id, control_dataset_id = cid,
+    study_id = d$study_id, study = d$study, species_short = d$species_short,
+    group_stand = d$group_stand,
+    model_label = wref$model_label, study_model_id = wref$study_model_id,
+    model_group = wref$model_group, age_G = G,
+    age_gestational_periods = d$conceptional_age_in_days/d$gestational_period_in_days,
+    conceptional_age_in_days = d$conceptional_age_in_days,
+    postnatal_age_in_days = d$gestational_age_in_days,
+    disease_value = d$outcome_value_stand, disease_aligned_value = aligned,
+    population_expected_aligned_units = pop,
+    conditional_expected_aligned_units = conditional,
+    source_effect_aligned_units = u,
+    lower_reference_y = lower, primary_peak_amplitude = amp,
+    disease_peak_relative = adjusted_display, normative_peak_relative = normative_display,
+    deviation_peak_units = delta, deviation_percent_of_peak = 100*delta,
+    normative_reference_original_units = ref, normative_percent_difference = pct,
+    nonpositive_normative_reference = !positive_ref,
+    control_model_age_min_G = age_min, control_model_age_max_G = age_max,
+    outside_control_model_age_range = G < age_min-1e-10 | G > age_max+1e-10,
+    normative_residual_sd_aligned_units = sigma,
+    within_study_percent_difference = wref$percent_difference,
+    within_study_comparison_method = wref$comparison_method,
+    hierarchical_weight = wref$hierarchical_weight,
+    model_hierarchical_weight = wref$model_hierarchical_weight)
+
+  # Preserve weights by category and model; ratio summaries explicitly
+  # report the retained mass if any expected densities are non-positive.
+  weighted_median <- function(x, w) {
+    if (!length(x)) return(NA_real_)
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    cw <- cumsum(w); k <- which(cw >= 0.5 - 1e-12)[1]
+    if (abs(cw[k]-0.5) <= 1e-12 && k < length(x))
+      return(mean(x[c(k, k+1)]))
+    x[k]
+  }
+  summarize <- function(strata, weights, level) {
+    do.call(rbind, lapply(sort(unique(strata)), function(g) {
+      ii <- which(strata == g)
+      w <- weights[ii]
+      stopifnot(abs(sum(w)-1) < 1e-12)
+      x <- z$deviation_percent_of_peak[ii]
+      r <- z$normative_percent_difference[ii]
+      ok <- is.finite(r)
+      rmed <- weighted_median(r[ok], w[ok])
+      med <- weighted_median(x, w)
+      data.frame(summary_level = level, label = g,
+                 group_stand = unique(z$group_stand[ii]),
+                 n_studies = length(unique(z$study_id[ii])),
+                 n_study_models = length(unique(z$study_model_id[ii])),
+                 n_datasets = length(unique(z$dataset_id[ii])),
+                 n_observations = length(ii),
+                 percent_above = 100*sum(w[x > 0]),
+                 percent_below = 100*sum(w[x < 0]),
+                 percent_equal = 100*sum(w[x == 0]),
+                 mean_deviation_percent_of_peak = sum(w*x),
+                 median_deviation_percent_of_peak = med,
+                 scaled_mad_peak_pp = 1.4826*weighted_median(abs(x-med), w),
+                 n_ratio_defined = sum(ok), ratio_defined_weight = sum(w[ok]),
+                 median_normative_percent_difference = rmed,
+                 scaled_mad_normative_pp = 1.4826*weighted_median(abs(r[ok]-rmed), w[ok]),
+                 n_nonpositive_reference = sum(!ok),
+                 n_outside_control_age_range = sum(z$outside_control_model_age_range[ii]))
+    }))
+  }
+  gs <- summarize(z$group_stand, z$hierarchical_weight, "disease_risk_category")
+  ms <- summarize(z$model_group, z$model_hierarchical_weight, "model_group")
+
+  # Agreement on the same ratio scale, with exactly the same contributor
+  # weights for the two reference approaches. Descriptive, not inferential.
+  wrank <- function(x, w) {
+    o <- order(x); x <- x[o]; w <- w[o]
+    r <- cumsum(w)-w/2
+    for (v in unique(x[duplicated(x)])) {
+      i <- which(x == v)
+      r[i] <- sum(w[x < v])+sum(w[i])/2
+    }
+    ans <- numeric(length(x)); ans[o] <- r; ans
+  }
+  agreement <- function(ii, weights, label) {
+    w <- weights[ii]; w <- w/sum(w)
+    x <- z$normative_percent_difference[ii]
+    y <- z$within_study_percent_difference[ii]
+    ok <- is.finite(x) & is.finite(y)
+    mass <- sum(w[ok])
+    if (!any(ok)) return(data.frame(label = label, n = 0L, retained_weight = 0,
+                                   concordance = NA_real_, median_absolute_difference = NA_real_,
+                                   spearman = NA_real_, normative_esd = NA_real_,
+                                   within_study_esd = NA_real_))
+    x <- x[ok]; y <- y[ok]; w <- w[ok]/mass
+    rx <- wrank(x, w); ry <- wrank(y, w)
+    rx <- rx-sum(w*rx); ry <- ry-sum(w*ry)
+    den <- sqrt(sum(w*rx^2)*sum(w*ry^2))
+    data.frame(label = label, n = length(x), retained_weight = mass,
+               concordance = 100*sum(w[sign(x) == sign(y)]),
+               median_absolute_difference = weighted_median(abs(x-y), w),
+               spearman = if (den > 0) sum(w*rx*ry)/den else NA_real_,
+               normative_esd = 1.4826*weighted_median(abs(x-weighted_median(x, w)), w),
+               within_study_esd = 1.4826*weighted_median(abs(y-weighted_median(y, w)), w))
+  }
+  wg <- z$hierarchical_weight
+  # Pooled comparison: each of the 35 unique publications has equal weight,
+  # regardless of the number of risk categories it contributes to.
+  # Within publication, datasets and then observations are equally weighted.
+  # Category-level comparisons retain the separately normalized category weights.
+  wa <- numeric(nrow(z))
+  pubs <- unique(z$study_id)
+  for (p in pubs) {
+    ii <- which(z$study_id == p)
+    ds <- unique(z$dataset_id[ii])
+    for (k in ds) {
+      jj <- ii[z$dataset_id[ii] == k]
+      wa[jj] <- 1/(length(pubs)*length(ds)*length(jj))
+    }
+  }
+  stopifnot(abs(sum(wa)-1) < 1e-12,
+            all(abs(tapply(wa, z$study_id, sum)-1/length(pubs)) < 1e-12))
+  ag <- rbind(agreement(seq_len(nrow(z)), wa, "all"),
+              do.call(rbind, lapply(sort(unique(z$group_stand)), function(g)
+                agreement(which(z$group_stand == g), wg, g))))
+
+  dir.create(out, recursive = TRUE, showWarnings = FALSE)
+  write.csv(p, file.path(out, "rodent_control_alignment_replay_qc.csv"), row.names = FALSE)
+  write.csv(z, file.path(out, "rodent_normative_source_adjusted_observations.csv"), row.names = FALSE)
+  write.csv(gs, file.path(out, "rodent_normative_source_adjusted_summary.csv"), row.names = FALSE)
+  write.csv(ms, file.path(out, "rodent_normative_source_adjusted_model_summary.csv"), row.names = FALSE)
+  write.csv(ag, file.path(out, "rodent_reference_agreement.csv"), row.names = FALSE)
+  writeLines(capture.output(sessionInfo()), file.path(out, "rodent_normative_source_adjusted_sessionInfo.txt"))
+  message("Verified ", nrow(aa), " aligned controls in ", nrow(p),
+          " control datasets; maximum reconstruction error = ", signif(max(er), 4))
+  message("Disease observations: ", nrow(z), "; non-positive reference: ",
+          sum(z$nonpositive_normative_reference), "; outside control age range: ",
+          sum(z$outside_control_model_age_range))
+  print(gs, row.names = FALSE)
+  print(ag, row.names = FALSE)
+  if (any(!positive_ref))
+    warning("Some inverse-transformed expected densities are non-positive; inspect flagged observations before interpreting ratio summaries.")
+  invisible(list(observations = z, group_summary = gs, model_summary = ms,
+                 agreement = ag, alignment_qc = p))
+}
+
+run_rodent_normative_reference(project_root = project_root)
+```
+
+## 9. Rodent disease: normative percentiles and reference sensitivity
+
+Calculate the same age-specific Gaussian predictive percentiles as in the human analyses, using the source-adjusted fitted mean, conditional design-matrix coefficient uncertainty (including smoothing-parameter uncertainty), and residual variance of each frozen species-specific GAM. Summarize percentiles and primary-peak-relative deviations with publication/dataset/observation weights both within each disease/risk category and within each original model group. Evaluate sensitivity to excluding observations for which the inverse-transformed normative expected density is non-positive, recomputing all hierarchical weights for the retained observations. These summaries are descriptive.
+
+```{r 08-rodent-percentiles}
+run_rodent_normative_percentiles <- function(project_root = ".") {
+  stopifnot(requireNamespace("mgcv", quietly = TRUE))
+  derived <- file.path(project_root, "Data", "derived")
+  md <- file.path(derived, "normative_landmarks")
+  out <- file.path(derived, "disease_trajectories")
+  d <- read.csv(file.path(out, "rodent_normative_source_adjusted_observations.csv"),
+                stringsAsFactors = FALSE)
+  d <- d[order(d$id), ]
+  fits <- readRDS(file.path(md, "Figure2_model_fits.rds"))
+  pd <- readRDS(file.path(md, "Figure2_plot_data.rds"))
+  stopifnot(nrow(d) == 1000L, !anyDuplicated(d$id),
+            all(d$species_short %in% c("mouse", "rat")),
+            length(unique(d$model_group)) == 33L,
+            sum(d$nonpositive_normative_reference) == 2L,
+            all(is.finite(d$deviation_percent_of_peak)),
+            all(is.finite(d$conditional_expected_aligned_units)),
+            all(d$primary_peak_amplitude > 0))
+
+  # Repeat the frozen conditional design-matrix calculation exactly as in
+  # Section 8, and evaluate the diagonal of its predictive covariance.
+  d$normative_mean_se_aligned_units <- NA_real_
+  d$normative_predictive_sd_aligned_units <- NA_real_
+  d$normative_percentile <- NA_real_
+  calibration_rows <- list()
+  for (sp in c("mouse", "rat")) {
+    ii <- which(d$species_short == sp)
+    fit <- fits$species_gam_fits[[sp]]
+    info <- fits$species_model_info[as.character(fits$species_model_info$species_short) == sp, ]
+    stopifnot(inherits(fit, "gam"), fit$family$link == "identity",
+              nrow(info) == 1L, !is.null(fit$Vc))
+    mf <- fit$model
+    lookup <- unique(data.frame(dataset_id = as.character(mf$dataset_id),
+                                publication_id = as.character(mf$publication_id)))
+    stopifnot(!anyDuplicated(lookup$dataset_id))
+    pid <- lookup$publication_id[match(as.character(d$control_dataset_id[ii]), lookup$dataset_id)]
+    lx <- log(d$age_G[ii])
+    nd <- data.frame(
+      dataset_id = factor(as.character(d$control_dataset_id[ii]), levels = levels(mf$dataset_id)),
+      publication_id = factor(pid, levels = levels(mf$publication_id)),
+      log_x = lx, log_x_c = lx-info$log_x_center)
+    stopifnot(!anyNA(nd), all(is.finite(lx)))
+    grid <- pd$trajectories[as.character(pd$trajectories$species_short) == sp, ]
+    gx <- sort(grid$x)
+    stopifnot(length(gx) > 1L, !anyDuplicated(gx),
+              all(lx >= min(gx)), all(lx <= max(gx)))
+    k <- pmax(1L, pmin(length(gx)-1L, findInterval(lx, gx)))
+    t <- (lx-gx[k])/(gx[k+1L]-gx[k])
+    mk <- function(x) {
+      nd2 <- nd; nd2$log_x <- x; nd2$log_x_c <- x-info$log_x_center
+      predict(fit, newdata = nd2, type = "lpmatrix")
+    }
+    X <- mk(gx[k])*(1-t)+mk(gx[k+1L])*t
+    mu <- drop(X %*% coef(fit))
+    stopifnot(max(abs(mu-d$conditional_expected_aligned_units[ii])) < 1e-7)
+    V <- vcov(fit, unconditional = TRUE)
+    sigma <- sqrt(fit$sig2)
+    stopifnot(all(is.finite(V)), is.finite(sigma), sigma > 0,
+              max(abs(sigma-d$normative_residual_sd_aligned_units[ii])) < 1e-8)
+    mean_var <- rowSums((X %*% V)*X)
+    stopifnot(all(is.finite(mean_var)), min(mean_var) > -1e-10)
+    mean_var <- pmax(mean_var, 0)
+    predictive_sd <- sqrt(mean_var + sigma^2)
+    d$normative_mean_se_aligned_units[ii] <- sqrt(mean_var)
+    d$normative_predictive_sd_aligned_units[ii] <- predictive_sd
+
+    # Algebraically identical to the human CDF in primary-peak units:
+    # both numerator and denominator are scaled by the same peak amplitude.
+    p <- 100*pnorm((d$disease_aligned_value[ii]-mu)/predictive_sd)
+    p_peak <- 100*pnorm(d$deviation_peak_units[ii]/
+                        (predictive_sd/d$primary_peak_amplitude[ii]))
+    stopifnot(all(is.finite(p)), all(p >= 0 & p <= 100),
+              max(abs(p-p_peak)) < 1e-7)
+    d$normative_percentile[ii] <- p
+
+    # In-sample normative calibration, following the human analysis. This
+    # is an internal calibration diagnostic, not independent validation.
+    Xc <- predict(fit, type = "lpmatrix")
+    yc <- model.response(mf)
+    vc <- rowSums((Xc %*% V)*Xc)
+    stopifnot(length(yc) == nrow(Xc), all(is.finite(vc)), min(vc) > -1e-10)
+    pc <- 100*pnorm((yc-drop(Xc %*% coef(fit)))/sqrt(pmax(vc, 0)+sigma^2))
+    calibration_rows[[sp]] <- data.frame(
+      species_short = sp, dataset_id = as.character(mf$dataset_id),
+      publication_id = as.character(mf$publication_id),
+      normative_percentile = pc)
+  }
+  stopifnot(all(is.finite(d$normative_percentile)),
+            all(is.finite(d$normative_predictive_sd_aligned_units)),
+            all(d$normative_predictive_sd_aligned_units > 0))
+
+  hierarchical_weights <- function(strata, publication, dataset) {
+    result <- rep(NA_real_, length(strata))
+    for (g in unique(strata)) {
+      ii <- which(strata == g)
+      studies <- unique(publication[ii])
+      for (p in studies) {
+        jj <- ii[publication[ii] == p]
+        datasets <- unique(dataset[jj])
+        for (ds in datasets) {
+          kk <- jj[dataset[jj] == ds]
+          result[kk] <- 1/(length(studies)*length(datasets)*length(kk))
+        }
+      }
+      stopifnot(abs(sum(result[ii])-1) < 1e-12,
+                all(abs(tapply(result[ii], publication[ii], sum) -
+                          1/length(studies)) < 1e-12))
+    }
+    stopifnot(all(is.finite(result)), all(result > 0))
+    result
+  }
+  # Match the human percentile-quantile convention. Use the human
+  # peak-deviation weighted-median convention for signed deviations.
+  wq <- function(x, w, p = c(.25, .5, .75)) {
+    stopifnot(length(x) > 0, all(is.finite(x)), all(w > 0))
+    if (length(x) == 1L) return(rep(x, length(p)))
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    approx(cumsum(w)-w/2, x, xout = p, rule = 2)$y
+  }
+  weighted_median <- function(x, w) {
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    cw <- cumsum(w); k <- which(cw >= .5-1e-12)[1]
+    if (abs(cw[k]-.5) <= 1e-12 && k < length(x))
+      return(mean(x[c(k, k+1)]))
+    x[k]
+  }
+  summarize <- function(a, strata, weights, level, analysis) {
+    do.call(rbind, lapply(sort(unique(strata)), function(g) {
+      ii <- which(strata == g)
+      w <- weights[ii]
+      stopifnot(abs(sum(w)-1) < 1e-12)
+      x <- a$deviation_percent_of_peak[ii]
+      p <- a$normative_percentile[ii]
+      med <- weighted_median(x, w)
+      q <- wq(p, w)
+      data.frame(
+        analysis = analysis, summary_level = level, label = g,
+        group_stand = unique(a$group_stand[ii]),
+        n_publications = length(unique(a$study_id[ii])),
+        n_study_models = length(unique(a$study_model_id[ii])),
+        n_datasets = length(unique(a$dataset_id[ii])),
+        n_observations = length(ii),
+        n_nonpositive_reference = sum(a$nonpositive_normative_reference[ii]),
+        nonpositive_reference_weight = sum(w[a$nonpositive_normative_reference[ii]]),
+        age_min_G = min(a$age_gestational_periods[ii]),
+        age_max_G = max(a$age_gestational_periods[ii]),
+        mean_deviation_percent_of_peak = sum(w*x),
+        median_deviation_percent_of_peak = med,
+        scaled_mad_peak_pp = 1.4826*weighted_median(abs(x-med), w),
+        percent_above_normative_mean = 100*sum(w[x > 0]),
+        percent_below_normative_mean = 100*sum(w[x < 0]),
+        percentile_q25 = q[1],
+        percentile_median = q[2],
+        percentile_q75 = q[3],
+        lower_tertile_pct = 100*sum(w[p < 100/3]),
+        middle_tertile_pct = 100*sum(w[p >= 100/3 & p <= 200/3]),
+        upper_tertile_pct = 100*sum(w[p > 200/3]))
+    }))
+  }
+  get_weights <- function(a) {
+    list(category = hierarchical_weights(a$group_stand, a$study_id, a$dataset_id),
+         model = hierarchical_weights(a$model_group, a$study_id, a$dataset_id))
+  }
+  w <- get_weights(d)
+  stopifnot(max(abs(w$category-d$hierarchical_weight)) < 1e-12,
+            max(abs(w$model-d$model_hierarchical_weight)) < 1e-12)
+
+  # Primary descriptive summaries retain all 1,000 aligned observations.
+  # Sensitivity excludes any non-positive original-unit reference and
+  # restores equal publication/dataset/observation weights among the survivors.
+  keep <- !d$nonpositive_normative_reference
+  ds <- d[keep, ]
+  stopifnot(nrow(ds) == 998L, length(unique(ds$model_group)) == 33L,
+            setequal(ds$dataset_id, d$dataset_id))
+  ws <- get_weights(ds)
+  d$sensitivity_hierarchical_weight <- 0
+  d$sensitivity_model_hierarchical_weight <- 0
+  d$sensitivity_hierarchical_weight[keep] <- ws$category
+  d$sensitivity_model_hierarchical_weight[keep] <- ws$model
+  all_cat <- summarize(d, d$group_stand, w$category, "disease_risk_category", "all_observations")
+  all_model <- summarize(d, d$model_group, w$model, "model_group", "all_observations")
+  sens_cat <- summarize(ds, ds$group_stand, ws$category, "disease_risk_category", "positive_reference_only")
+  sens_model <- summarize(ds, ds$model_group, ws$model, "model_group", "positive_reference_only")
+  summaries <- rbind(all_cat, all_model, sens_cat, sens_model)
+  change <- merge(rbind(all_cat, all_model), rbind(sens_cat, sens_model),
+                  by = c("summary_level", "label", "group_stand"),
+                  suffixes = c("_all", "_sensitivity"), sort = FALSE)
+  change$n_excluded <- change$n_observations_all-change$n_observations_sensitivity
+  for (v in c("mean_deviation_percent_of_peak", "median_deviation_percent_of_peak",
+              "percent_above_normative_mean", "percentile_median",
+              "lower_tertile_pct", "upper_tertile_pct")) {
+    change[[paste0(v, "_change")]] <-
+      change[[paste0(v, "_sensitivity")]]-change[[paste0(v, "_all")]]
+  }
+
+  # Calibration is summarized separately within each normative species
+  # and its disease-matched control subset.
+  cal <- do.call(rbind, calibration_rows)
+  cs <- function(a, label) {
+    stopifnot(nrow(a) > 0L, all(is.finite(a$normative_percentile)))
+    w <- hierarchical_weights(rep(label, nrow(a)), a$publication_id, a$dataset_id)
+    q <- wq(a$normative_percentile, w)
+    data.frame(species_short = unique(a$species_short), reference_set = label,
+               n_observations = nrow(a),
+               n_publications = length(unique(a$publication_id)),
+               n_datasets = length(unique(a$dataset_id)),
+               percentile_q25 = q[1], percentile_median = q[2], percentile_q75 = q[3])
+  }
+  calibration <- do.call(rbind, lapply(c("mouse", "rat"), function(sp) {
+    a <- cal[cal$species_short == sp, ]
+    matched <- a[a$dataset_id %in% as.character(d$control_dataset_id[d$species_short == sp]), ]
+    stopifnot(setequal(matched$dataset_id, as.character(d$control_dataset_id[d$species_short == sp])))
+    rbind(cs(a, "all_normative_controls"), cs(matched, "disease_matched_controls"))
+  }))
+
+  write.csv(d, file.path(out, "rodent_normative_percentile_observations.csv"), row.names = FALSE)
+  write.csv(all_cat, file.path(out, "rodent_normative_percentile_summary.csv"), row.names = FALSE)
+  write.csv(all_model, file.path(out, "rodent_normative_percentile_model_summary.csv"), row.names = FALSE)
+  write.csv(summaries, file.path(out, "rodent_nonpositive_reference_sensitivity_summaries.csv"), row.names = FALSE)
+  write.csv(change, file.path(out, "rodent_nonpositive_reference_sensitivity_changes.csv"), row.names = FALSE)
+  write.csv(calibration, file.path(out, "rodent_normative_percentile_calibration.csv"), row.names = FALSE)
+  writeLines(capture.output(sessionInfo()), file.path(out, "rodent_normative_percentile_sessionInfo.txt"))
+
+  print(all_cat, row.names = FALSE)
+  print(calibration, row.names = FALSE)
+  print(change[change$n_excluded > 0L,
+    c("summary_level", "label", "n_excluded", "nonpositive_reference_weight_all",
+      "mean_deviation_percent_of_peak_all", "mean_deviation_percent_of_peak_sensitivity",
+      "percentile_median_all", "percentile_median_sensitivity")], row.names = FALSE)
+  message("Computed 1,000 normative percentiles; sensitivity retains ", nrow(ds),
+          " observations. All checks passed.")
+  invisible(list(observations = d, summaries = summaries,
+                 sensitivity_changes = change, calibration = calibration))
+}
+
+run_rodent_normative_percentiles(project_root = project_root)
+```
+
+## 10. Rodent disease: final harmonized model classifications
+
+Apply the reviewed source mapping to the 33 specific model groups, and assign 24 biological families. The 15q11–q13 duplication family contains ASD-associated PatDp/+ and shared-risk MatDp/+; keep the common biological family but analyze its two category-specific strata separately (25 category-family strata total). Preserve original experimental labels and study-model/dataset identifiers. Recompute publication/dataset/observation weights independently within each category-model or category-family stratum, including after excluding the two non-positive original-unit normative references. No normative model, reference or phenotype value is changed.
+
+```{r 08-rodent-harmonization}
+run_rodent_harmonization <- function(project_root = ".") {
+  src <- file.path(project_root, "Data", "source")
+  out <- file.path(project_root, "Data", "derived", "disease_trajectories")
+  d <- read.csv(file.path(out, "rodent_normative_percentile_observations.csv"),
+                stringsAsFactors = FALSE)
+  h <- read.csv(file.path(src, "rodent_model_harmonization_map.csv"),
+                stringsAsFactors = FALSE)
+  mm <- read.csv(file.path(src, "rodent_model_dataset_map.csv"),
+                 stringsAsFactors = FALSE)
+  required <- c("group_stand", "model_group_33", "model_group_harmonized",
+                "model_family")
+  stopifnot(all(required %in% names(h)), !anyNA(h[, required]),
+            all(vapply(h[, required], function(v) all(nzchar(v)), logical(1))),
+            nrow(h) == 33L, nrow(d) == 1000L, !anyDuplicated(d$id),
+            length(unique(d$study_id)) == 35L,
+            length(unique(d$study_model_id)) == 46L,
+            length(unique(d$dataset_id)) == 79L,
+            sum(d$nonpositive_normative_reference) == 2L,
+            !anyDuplicated(mm$dataset_id))
+  key <- function(category, model) paste(category, model, sep = "|")
+  hk <- key(h$group_stand, h$model_group_33)
+  dk <- key(d$group_stand, d$model_group)
+  stopifnot(!anyDuplicated(hk), setequal(hk, unique(dk)))
+  mi <- match(d$dataset_id, mm$dataset_id)
+  stopifnot(!anyNA(mi),
+            all(d$model_label == mm$model_label[mi]),
+            all(d$study_model_id == mm$study_model_id[mi]),
+            all(d$model_group == mm$model_group[mi]),
+            all(d$group_stand == mm$group_stand[mi]))
+  j <- match(dk, hk)
+  stopifnot(!anyNA(j))
+  d$model_group_33 <- d$model_group
+  d$model_group_harmonized <- h$model_group_harmonized[j]
+  d$model_family <- h$model_family[j]
+  d$category_family <- key(d$group_stand, d$model_family)
+  family_categories <- vapply(split(d$group_stand, d$model_family),
+                              function(x) length(unique(x)), integer(1))
+  stopifnot(length(unique(d$model_group_33)) == 33L,
+            length(unique(d$model_group_harmonized)) == 33L,
+            length(unique(d$model_family)) == 24L,
+            length(unique(d$category_family)) == 25L,
+            all(vapply(split(d$group_stand, d$model_group_harmonized),
+                       function(x) length(unique(x)) == 1L, logical(1))),
+            sum(family_categories > 1L) == 1L,
+            unname(family_categories["15q11–q13 duplication"]) == 2L)
+  
+  hierarchical_weights <- function(strata, publication, dataset) {
+    w <- numeric(length(strata))
+    for (g in unique(strata)) {
+      ii <- which(strata == g)
+      pubs <- unique(publication[ii])
+      for (p in pubs) {
+        jj <- ii[publication[ii] == p]
+        ds <- unique(dataset[jj])
+        for (k in ds) {
+          kk <- jj[dataset[jj] == k]
+          w[kk] <- 1/(length(pubs)*length(ds)*length(kk))
+        }
+      }
+      stopifnot(abs(sum(w[ii])-1) < 1e-12,
+                max(abs(tapply(w[ii], publication[ii], sum)-1/length(pubs))) < 1e-12)
+    }
+    stopifnot(all(is.finite(w)), all(w > 0))
+    w
+  }
+  w_for <- function(a, strata)
+    hierarchical_weights(a[[strata]], a$study_id, a$dataset_id)
+  stopifnot(max(abs(w_for(d, "group_stand")-d$hierarchical_weight)) < 1e-12,
+            max(abs(w_for(d, "model_group_33")-d$model_hierarchical_weight)) < 1e-12)
+  levels_to_summarize <- c("study_model_id", "model_group_33",
+                           "model_group_harmonized", "category_family")
+  weight_columns <- c("study_model_hierarchical_weight", "original_model_hierarchical_weight",
+                      "harmonized_model_hierarchical_weight", "family_hierarchical_weight")
+  keep <- !d$nonpositive_normative_reference
+  stopifnot(sum(keep) == 998L)
+  for (k in seq_along(levels_to_summarize)) {
+    s <- levels_to_summarize[k]
+    wc <- weight_columns[k]
+    d[[wc]] <- w_for(d, s)
+    sw <- numeric(nrow(d))
+    sw[keep] <- w_for(d[keep, ], s)
+    d[[paste0("sensitivity_", wc)]] <- sw
+    stopifnot(setequal(d[[s]][keep], d[[s]]))
+  }
+  stopifnot(max(abs(d$original_model_hierarchical_weight-d$model_hierarchical_weight)) < 1e-12,
+            max(abs(d$sensitivity_original_model_hierarchical_weight-
+                    d$sensitivity_model_hierarchical_weight)) < 1e-12,
+            max(abs(w_for(d[keep, ], "group_stand")-
+                    d$sensitivity_hierarchical_weight[keep])) < 1e-12)
+  
+  weighted_median <- function(x, w) {
+    stopifnot(length(x) > 0L, all(is.finite(x)), all(w > 0))
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    cw <- cumsum(w); k <- which(cw >= .5-1e-12)[1]
+    if (abs(cw[k]-.5) <= 1e-12 && k < length(x))
+      return(mean(x[c(k, k+1)]))
+    x[k]
+  }
+  wq <- function(x, w) {
+    stopifnot(length(x) > 0L, all(is.finite(x)), all(w > 0))
+    if (length(x) == 1L) return(rep(x, 3L))
+    o <- order(x); x <- x[o]; w <- w[o]/sum(w)
+    approx(cumsum(w)-w/2, x, xout = c(.25,.5,.75), rule = 2)$y
+  }
+  summarize <- function(a, strata, weights, analysis) {
+    do.call(rbind, lapply(sort(unique(a[[strata]])), function(g) {
+      ii <- which(a[[strata]] == g)
+      w <- a[[weights]][ii]
+      x <- a$deviation_percent_of_peak[ii]
+      p <- a$normative_percentile[ii]
+      y <- a$within_study_percent_difference[ii]
+      r <- a$normative_percent_difference[ii]
+      ok <- is.finite(r)
+      stopifnot(abs(sum(w)-1) < 1e-12, all(w > 0),
+                all(is.finite(x)), all(is.finite(p)), all(is.finite(y)))
+      q <- wq(p, w)
+      med <- weighted_median(x, w)
+      level_label <- if (strata == "category_family") "model_family" else strata
+      display_label <- if (strata == "category_family") unique(a$model_family[ii]) else g
+      stopifnot(length(display_label) == 1L, length(unique(a$group_stand[ii])) == 1L)
+      data.frame(analysis = analysis, summary_level = level_label, label = display_label,
+                 group_stand = unique(a$group_stand[ii]),
+                 n_publications = length(unique(a$study_id[ii])),
+                 n_study_models = length(unique(a$study_model_id[ii])),
+                 n_datasets = length(unique(a$dataset_id[ii])),
+                 n_observations = length(ii),
+                 n_nonpositive_reference = sum(!ok),
+                 nonpositive_reference_weight = sum(w[!ok]),
+                 age_min_G = min(a$age_gestational_periods[ii]),
+                 age_max_G = max(a$age_gestational_periods[ii]),
+                 mean_deviation_percent_of_peak = sum(w*x),
+                 median_deviation_percent_of_peak = med,
+                 scaled_mad_peak_pp = 1.4826*weighted_median(abs(x-med), w),
+                 percentile_q25 = q[1], percentile_median = q[2], percentile_q75 = q[3],
+                 lower_tertile_pct = 100*sum(w[p < 100/3]),
+                 middle_tertile_pct = 100*sum(w[p >= 100/3 & p <= 200/3]),
+                 upper_tertile_pct = 100*sum(w[p > 200/3]),
+                 median_within_study_percent_difference = weighted_median(y, w),
+                 median_normative_percent_difference =
+                   if (any(ok)) weighted_median(r[ok], w[ok]) else NA_real_,
+                 stringsAsFactors = FALSE)
+    }))
+  }
+  sums <- do.call(rbind, lapply(seq_along(levels_to_summarize), function(k) {
+    s <- levels_to_summarize[k]; wc <- weight_columns[k]
+    rbind(summarize(d, s, wc, "all_observations"),
+          summarize(d[keep, ], s, paste0("sensitivity_", wc),
+                    "positive_reference_only"))
+  }))
+  count <- do.call(rbind, lapply(sort(unique(d$group_stand)), function(g) {
+    z <- d[d$group_stand == g, ]
+    data.frame(group_stand = g, n_publications = length(unique(z$study_id)),
+               n_datasets = length(unique(z$dataset_id)),
+               n_study_models = length(unique(z$study_model_id)),
+               n_original_groups = length(unique(z$model_group_33)),
+               n_harmonized_groups = length(unique(z$model_group_harmonized)),
+               n_families = length(unique(z$model_family)),
+               n_observations = nrow(z), stringsAsFactors = FALSE)
+  }))
+  expect <- c(autism = 15L, autism_schizophrenia_shared_risk = 10L, schizophrenia = 8L)
+  expect_families <- c(autism = 11L, autism_schizophrenia_shared_risk = 9L, schizophrenia = 5L)
+  stopifnot(all(count$n_harmonized_groups == expect[count$group_stand]),
+            all(count$n_families == expect_families[count$group_stand]),
+            sum(count$n_observations) == 1000L,
+            sum(count$n_harmonized_groups) == 33L,
+            sum(count$n_families) == 25L,
+            nrow(sums) == 2L*(46L+33L+33L+25L))
+  inventory <- unique(d[, c("study_id", "study", "species_short", "group_stand",
+                              "dataset_id", "model_label", "study_model_id",
+                              "model_group_33", "model_group_harmonized",
+                              "model_family")])
+  stopifnot(nrow(inventory) == 79L)
+  inventory <- inventory[order(inventory$group_stand,
+                               inventory$model_group_harmonized,
+                               inventory$study_id, inventory$dataset_id), ]
+  write.csv(d, file.path(out, "rodent_harmonized_observations.csv"), row.names = FALSE)
+  write.csv(count, file.path(out, "rodent_harmonization_counts.csv"), row.names = FALSE)
+  write.csv(inventory, file.path(out, "rodent_harmonized_dataset_inventory.csv"),
+            row.names = FALSE)
+  write.csv(sums, file.path(out, "rodent_harmonized_model_summaries.csv"), row.names = FALSE)
+  writeLines(capture.output(sessionInfo()),
+             file.path(out, "rodent_harmonization_sessionInfo.txt"))
+  print(count, row.names = FALSE)
+  message("Verified 1,000 observations, 46 study-specific models, 33 original groups, ",
+          "33 specific groups, 24 biological families and 25 category-family strata. Category weights unchanged.")
+  invisible(list(observations = d, counts = count, inventory = inventory,
+                 summaries = sums))
+}
+
+run_rodent_harmonization(project_root = project_root)
+```
+
+## 11. Rodent disease: overall deviations and consolidated-model age dependence
+
+Use the frozen mouse and rat GAMs, propagating unconditional coefficient uncertainty jointly within each species and independently between species. The primary overall-deviation tests use all observations, category-specific hierarchical weights, and publication-level HC2 wild multipliers. Observation-level multipliers and exclusion of nonpositive original-unit references are retained as sensitivity analyses. For age dependence, use weights recalculated within each of the 25 consolidated perturbation-by-risk groups. Compare linear and eligible three-degree-of-freedom natural cubic spline models of log gestational age with the intercept-only model. The age tests use a common wild multiplier within each publication–species–age block; they do not model residual dependence between ages. Apply Benjamini–Hochberg correction separately across the 25 linear and eight spline tests. These age associations are exploratory, not evidence of a longitudinal change within individual animals. Table S29 reports the results generated by this R workflow.
+
+```{r 08-rodent-age-regressions}
+prepare_rodent_regression_inputs <- function(project_root = ".") {
+  stopifnot(requireNamespace("mgcv", quietly = TRUE))
+  derived <- file.path(project_root, "Data", "derived")
+  md <- file.path(derived, "normative_landmarks")
+  out <- file.path(derived, "disease_trajectories")
+  d <- read.csv(file.path(out, "rodent_harmonized_observations.csv"),
+                stringsAsFactors = FALSE)
+  d <- d[order(d$id), ]
+  fits <- readRDS(file.path(md, "Figure2_model_fits.rds"))
+  pd <- readRDS(file.path(md, "Figure2_plot_data.rds"))
+  stopifnot(nrow(d) == 1000L, !anyDuplicated(d$id),
+            length(unique(d$study_id)) == 35L,
+            length(unique(d$study_model_id)) == 46L,
+            length(unique(d$model_group_harmonized)) == 33L,
+            sum(d$nonpositive_normative_reference) == 2L,
+            all(d$group_stand[d$nonpositive_normative_reference] == "schizophrenia"),
+            all(d$age_G > 0), all(d$primary_peak_amplitude > 0),
+            all(is.finite(d$deviation_peak_units)),
+            all(is.finite(d$normative_mean_se_aligned_units)),
+            all(d$species_short %in% c("mouse", "rat")))
+
+  # Reconstruct the exact conditional prediction design used in Sections 8–9.
+  # Compress duplicated control-dataset/age rows before drawing their joint
+  # uncertainty, then expand the same draw to all observations sharing a row.
+  covariance <- list()
+  for (sp in c("mouse", "rat")) {
+    ii <- which(d$species_short == sp)
+    a <- d[ii, ]
+    fit <- fits$species_gam_fits[[sp]]
+    info <- fits$species_model_info[as.character(fits$species_model_info$species_short) == sp, ]
+    stopifnot(inherits(fit, "gam"), fit$family$link == "identity",
+              nrow(info) == 1L, !is.null(fit$Vc))
+    mf <- fit$model
+    lookup <- unique(data.frame(dataset_id = as.character(mf$dataset_id),
+                                publication_id = as.character(mf$publication_id)))
+    stopifnot(!anyDuplicated(lookup$dataset_id))
+    pid <- lookup$publication_id[match(as.character(a$control_dataset_id),
+                                      lookup$dataset_id)]
+    lx <- log(a$age_G)
+    nd <- data.frame(
+      dataset_id = factor(as.character(a$control_dataset_id), levels = levels(mf$dataset_id)),
+      publication_id = factor(pid, levels = levels(mf$publication_id)),
+      log_x = lx, log_x_c = lx-info$log_x_center)
+    stopifnot(!anyNA(nd), all(is.finite(lx)))
+    gx <- sort(pd$trajectories$x[as.character(pd$trajectories$species_short) == sp])
+    stopifnot(length(gx) > 1L, !anyDuplicated(gx),
+              all(lx >= min(gx)), all(lx <= max(gx)))
+    k <- pmax(1L, pmin(length(gx)-1L, findInterval(lx, gx)))
+    t <- (lx-gx[k])/(gx[k+1L]-gx[k])
+    mk <- function(x) {
+      nd2 <- nd; nd2$log_x <- x; nd2$log_x_c <- x-info$log_x_center
+      predict(fit, newdata = nd2, type = "lpmatrix")
+    }
+    X <- mk(gx[k])*(1-t)+mk(gx[k+1L])*t
+    mu <- drop(X %*% coef(fit))
+    stopifnot(max(abs(mu-a$conditional_expected_aligned_units)) < 1e-7,
+              max(abs((a$disease_aligned_value-mu)/a$primary_peak_amplitude-
+                      a$deviation_peak_units)) < 1e-7)
+    V <- vcov(fit, unconditional = TRUE)
+    stopifnot(all(is.finite(V)))
+    Xp <- X/a$primary_peak_amplitude
+    keys <- paste(a$control_dataset_id, sprintf("%.17g", a$age_G), sep = "|")
+    first <- which(!duplicated(keys))
+    back <- match(keys, keys[first])
+    Xu <- Xp[first, , drop = FALSE]
+    stopifnot(max(abs(Xu[back, , drop = FALSE]-Xp)) < 1e-10)
+    K <- Xu %*% V %*% t(Xu)
+    K <- (K+t(K))/2
+    e <- eigen(K, symmetric = TRUE)
+    stopifnot(min(e$values) > -1e-10)
+    L <- sweep(e$vectors, 2, sqrt(pmax(e$values, 0)), "*")
+    stopifnot(max(abs(tcrossprod(L)-K)) < 1e-8,
+              max(abs(diag(K)[back]-
+                      (a$normative_mean_se_aligned_units/a$primary_peak_amplitude)^2)) < 1e-8)
+    covariance[[sp]] <- list(ii = ii, L = L, back = back)
+  }
+
+  stopifnot(length(unique(d$dataset_id)) == 79L,
+            all(d$family_hierarchical_weight > 0))
+  list(d = d, covariance = covariance, out = out)
+}
+
+# These numerical regression definitions match the human analysis.
+rodent_regression_inverse <- function(X, wt) qr.solve(X*sqrt(wt), diag(sqrt(wt)))
+rodent_prepare_regression <- function(X, y, wt) {
+    stopifnot(qr(X)$rank == ncol(X), nrow(X) > ncol(X))
+    P <- rodent_regression_inverse(X, wt)
+    beta <- drop(P %*% y)
+    mu <- drop(X %*% beta)
+    h <- rowSums(X*t(P))
+    stopifnot(all(is.finite(h)), min(h) >= -1e-8, max(h) <= 1+1e-8)
+    list(P = P, beta = beta, mu = mu,
+         Q = qr.Q(qr(X*sqrt(wt))),
+         adj_resid = (y-mu)/sqrt(pmax(1-h, 1e-8)),
+         rss = sum(wt*(y-mu)^2), p = ncol(X))
+  }
+rodent_Fstat <- function(Y, Q0, Q1) {
+    Y <- as.matrix(Y)
+    ss <- colSums(Y^2)
+    r0 <- pmax(ss-colSums(crossprod(Q0, Y)^2), 0)
+    r1 <- pmax(ss-colSums(crossprod(Q1, Y)^2), 1e-14)
+    pmax(r0-r1, 0)/(ncol(Q1)-ncol(Q0))/(r1/(nrow(Y)-ncol(Q1)))
+  }
+
+# Display labels used in Supplementary Tables S28 and S29. The analysis key
+# remains risk category plus biological family (parental duplications separate).
+rodent_model_display <- function(group, family) {
+  labels <- c(Syngap1="Syngap1 haploinsufficiency",Dscam="Dscam deficiency",
+             Fmr1="Fmr1 knockout",Ube3a="Ube3a maternal loss",
+             Tbr1="Tbr1 loss of function",Erbb4="Erbb4 knockout",
+             Kalrn="Kalrn knockout",NR1="NR1 knockout",
+             "nBLA lesion"="Neonatal BLA lesion",Disc1="Disc1 knockdown",
+             Reeler="Heterozygous reeler (Reln)",Neurod2="Neurod2 knockout")
+  lab <- family
+  i <- family %in% names(labels)
+  lab[i] <- unname(labels[family[i]])
+  i <- family=="15q11–q13 duplication"
+  lab[i] <- ifelse(group[i]=="autism","Paternal 15q11–q13 duplication",
+                   "Maternal 15q11–q13 duplication")
+  lab
+}
+
+# Use a fixed simulation seed, covariance factorization and draw order,
+# including the observation-level sensitivity multipliers.
+run_rodent_overall_deviations <- function(input, B = 50000L,
+                                           seed = 20261227L, batch_size = 500L) {
+  stopifnot(B >= 1000L, batch_size >= 1L)
+  d <- input$d; covariance <- input$covariance
+  states <- list()
+  for (grp in sort(unique(d$group_stand))) {
+    for (sens in (if (grp == "schizophrenia") c(FALSE, TRUE) else FALSE)) {
+      ii <- which(d$group_stand == grp & (!sens | !d$nonpositive_normative_reference))
+      g <- d[ii, ]
+      w <- if (sens) g$sensitivity_hierarchical_weight else g$hierarchical_weight
+      stopifnot(all(w > 0), abs(sum(w)-1) < 1e-12)
+      w <- nrow(g)*w/sum(w)
+      m0 <- rodent_prepare_regression(matrix(1,nrow(g),1L),g$deviation_peak_units,w)
+      for (mult in c("observation","publication"))
+        states[[length(states)+1L]] <- list(ii=ii, group=grp, sensitivity=sens,
+                                            multiplier=mult,m0=m0,errors=numeric(B))
+    }
+  }
+  stopifnot(length(states)==8L)
+  publications <- unique(d$study_id)
+  pub_index <- match(d$study_id,publications)
+  n <- nrow(d)
+  set.seed(seed)
+  for (start in seq.int(1L,B,by=batch_size)) {
+    bb <- seq.int(start,min(B,start+batch_size-1L)); nb <- length(bb)
+    ref <- matrix(NA_real_,n,nb)
+    for (v in covariance) {
+      z <- v$L %*% matrix(rnorm(ncol(v$L)*nb),ncol(v$L),nb)
+      ref[v$ii,] <- z[v$back,,drop=FALSE]
+    }
+    stopifnot(all(is.finite(ref)))
+    so <- matrix(sample(c(-1,1),n*nb,replace=TRUE),n,nb)
+    sp <- matrix(sample(c(-1,1),length(publications)*nb,replace=TRUE),
+                 length(publications),nb)[pub_index,,drop=FALSE]
+    for (j in seq_along(states)) {
+      st <- states[[j]]; ii <- st$ii; m <- st$m0
+      signs <- if (st$multiplier=="observation") so[ii,,drop=FALSE] else sp[ii,,drop=FALSE]
+      st$errors[bb] <- drop(m$P %*% (m$mu+m$adj_resid*signs-ref[ii,,drop=FALSE]))-m$beta[1]
+      states[[j]] <- st
+    }
+    if (start==1L || max(bb)==B || (start-1L)%%(10L*batch_size)==0L)
+      message("Rodent overall-deviation bootstrap: ",max(bb),"/",B)
+  }
+  constants <- do.call(rbind,lapply(states,function(st) {
+    g <- d[st$ii,]; m0 <- st$m0$beta[1]; err <- st$errors
+    stopifnot(all(is.finite(err)))
+    cl <- m0+quantile(err,c(.025,.975),names=FALSE,type=7)
+    data.frame(group=st$group,
+       analysis=if(st$sensitivity) "positive_reference_only" else "all_observations",
+       adjustment="pooled_category", wild_multiplier=st$multiplier,
+       observations=nrow(g),datasets=length(unique(g$dataset_id)),
+       studies=length(unique(g$study_id)),mean_deviation=m0,
+       ci_lower=cl[1],ci_upper=cl[2],
+       p_two_sided=(1+sum(abs(err)>=abs(m0)))/(B+1),
+       simulations=B,seed=seed,weighting="hierarchical")
+  }))
+  stopifnot(nrow(constants)==8L, all(constants$ci_lower<=constants$ci_upper))
+  write.csv(constants,file.path(input$out,"rodent_constant_deviation_results.csv"),row.names=FALSE)
+  print(constants,row.names=FALSE)
+  invisible(constants)
+}
+
+run_rodent_consolidated_age_tests <- function(input,B=50000L,
+                                              seed=20261229L,batch_size=500L) {
+  stopifnot(B>=1000L,batch_size>=1L)
+  d <- input$d; covariance <- input$covariance
+  groups <- split(seq_len(nrow(d)),paste(d$group_stand,d$model_family,sep="|"))
+  blockkey <- paste(d$study_id,d$species_short,sprintf("%.17g",d$age_G),sep="|")
+  blockidx <- match(blockkey,unique(blockkey))
+  stopifnot(length(groups)==25L)
+  states <- lapply(groups,function(ii) {
+    g <- d[ii,]; y <- g$deviation_peak_units; x <- log(g$age_G)
+    wt <- g$family_hierarchical_weight
+    stopifnot(abs(sum(wt)-1)<1e-10,all(wt>0))
+    wt <- length(ii)*wt/sum(wt)
+    na <- length(unique(x)); nb <- length(unique(blockkey[ii]))
+    X0 <- matrix(1,length(ii),1L); X1 <- cbind(X0,x)
+    m0 <- rodent_prepare_regression(X0,y,wt)
+    m1 <- rodent_prepare_regression(X1,y,wt)
+    k <- quantile(x,c(0,1/3,2/3,1),names=FALSE,type=7)
+    m3 <- NULL; reason <- ""
+    if (na<4L || nb<=4L) {
+      reason <- "Requires at least four distinct ages and more than four publication-species-age blocks"
+    } else if (any(diff(k)<=0)) {
+      reason <- "Non-distinct quantile knots"
+    } else {
+      S <- vapply(2:4,function(j)
+        splinefun(k,diag(4)[,j],method="natural")(x),numeric(length(ii)))
+      X3 <- cbind(X0,S)
+      if (qr(X3)$rank<4L) {
+        reason <- "Rank-deficient spline"
+      } else {
+        m3 <- rodent_prepare_regression(X3,y,wt)
+      }
+    }
+    list(ii=ii,wt=wt,m0=m0,m1=m1,m3=m3,knots=k,reason=reason,
+         f1=rodent_Fstat(y*sqrt(wt),m0$Q,m1$Q),
+         f3=if(is.null(m3)) NA_real_ else rodent_Fstat(y*sqrt(wt),m0$Q,m3$Q),
+         hits1=0L,hits3=0L)
+  })
+  stopifnot(sum(vapply(states,function(s)!is.null(s$m3),logical(1)))==8L,
+            sum(vapply(groups,function(ii)length(unique(d$study_id[ii]))==1L,logical(1)))==15L)
+  n <- nrow(d)
+  set.seed(seed)
+  for (start in seq.int(1L,B,by=batch_size)) {
+    bb <- seq.int(start,min(B,start+batch_size-1L)); nb <- length(bb)
+    ref <- matrix(NA_real_,n,nb)
+    for (v in covariance)
+      ref[v$ii,] <- (v$L %*% matrix(rnorm(ncol(v$L)*nb),ncol(v$L),nb))[v$back,,drop=FALSE]
+    stopifnot(all(is.finite(ref)))
+    sb <- matrix(sample(c(-1,1),max(blockidx)*nb,replace=TRUE),
+                 max(blockidx),nb)[blockidx,,drop=FALSE]
+    for (j in seq_along(states)) {
+      st <- states[[j]]; ii <- st$ii
+      nul <- (st$m0$mu+st$m0$adj_resid*sb[ii,,drop=FALSE]-ref[ii,,drop=FALSE])*sqrt(st$wt)
+      st$hits1 <- st$hits1+sum(rodent_Fstat(nul,st$m0$Q,st$m1$Q)>=st$f1-1e-12)
+      if (!is.null(st$m3))
+        st$hits3 <- st$hits3+sum(rodent_Fstat(nul,st$m0$Q,st$m3$Q)>=st$f3-1e-12)
+      states[[j]] <- st
+    }
+    if (start==1L || max(bb)==B || (start-1L)%%(10L*batch_size)==0L)
+      message("Rodent consolidated-model age bootstrap: ",max(bb),"/",B)
+  }
+  results <- do.call(rbind,lapply(states,function(st) {
+    g <- d[st$ii,]; tested <- !is.null(st$m3)
+    slope <- 100*st$m1$beta[2]
+    data.frame(risk_category=g$group_stand[1],model_group=g$model_family[1],
+      display_model=rodent_model_display(g$group_stand[1],g$model_family[1]),
+      n_publications=length(unique(g$study_id)),n_datasets=length(unique(g$dataset_id)),
+      n_observations=nrow(g),n_distinct_ages=length(unique(g$age_G)),
+      n_publication_age_blocks=length(unique(blockkey[st$ii])),
+      min_age_G=min(g$age_G),max_age_G=max(g$age_G),
+      slope_pp_per_ln_age=slope,slope_pp_per_doubling=slope*log(2),
+      F_linear=st$f1,linear_partial_R2=1-st$m1$rss/st$m0$rss,
+      p_linear=(st$hits1+1)/(B+1),p_fdr_linear=NA_real_,
+      test_status=if(tested) "tested" else "not tested",reason=st$reason,
+      knots_G=if(tested) paste(format(exp(st$knots),digits=9,trim=TRUE),collapse=";") else NA_character_,
+      F_spline_vs_constant=st$f3,
+      partial_R2_vs_constant=if(tested) 1-st$m3$rss/st$m0$rss else NA_real_,
+      p_spline_vs_constant=if(tested) (st$hits3+1)/(B+1) else NA_real_,
+      p_fdr_spline_vs_constant=NA_real_,simulations=B,seed=seed,
+      row.names=NULL)
+  }))
+  results$p_fdr_linear <- p.adjust(results$p_linear,method="BH")
+  eligible <- results$test_status=="tested"
+  results$p_fdr_spline_vs_constant[eligible] <-
+    p.adjust(results$p_spline_vs_constant[eligible],method="BH")
+  stopifnot(nrow(results)==25L,sum(eligible)==8L,
+            all(is.finite(results$p_linear)),all(results$p_linear>0),
+            all(results$p_linear<=1),all(is.finite(results$p_spline_vs_constant[eligible])))
+  write.csv(results,file.path(input$out,"rodent_table_S29_age_dependence.csv"),row.names=FALSE)
+  print(results[,c("risk_category","model_group","slope_pp_per_ln_age",
+    "p_linear","p_fdr_linear","p_spline_vs_constant","p_fdr_spline_vs_constant")],row.names=FALSE)
+  invisible(results)
+}
+
+rodent_regression_inputs <- prepare_rodent_regression_inputs(project_root)
+rodent_overall_results <- run_rodent_overall_deviations(rodent_regression_inputs)
+rodent_age_results <- run_rodent_consolidated_age_tests(rodent_regression_inputs)
+writeLines(capture.output(sessionInfo()),
+           file.path(rodent_regression_inputs$out,"rodent_age_analysis_sessionInfo.txt"))
+```
+
+## 12. Rodent disease: descriptive summaries and weighting sensitivity
+
+Extract the primary publication-level overall-deviation results (Table S27d),
+summarize the observation-level deviations and consolidated model directions
+(Tables S27b and S28), and compare the primary weights with an alternative
+publication–model–dataset–observation weighting scheme. Preserve the 220
+dataset-age means as descriptive outputs; inference and Figure 5i–k use
+individual observations or the hierarchically weighted estimates.
+
+```{r 08-rodent-results-checkpoint}
+run_rodent_results_checkpoint <- function(project_root = ".") {
+  out <- file.path(project_root, "Data", "derived", "disease_trajectories")
+  d <- read.csv(file.path(out, "rodent_harmonized_observations.csv"),
+                stringsAsFactors = FALSE)
+  constants <- read.csv(file.path(out, "rodent_constant_deviation_results.csv"),
+                        stringsAsFactors = FALSE)
+  stopifnot(nrow(d) == 1000L, !anyDuplicated(d$id),
+            length(unique(d$dataset_id)) == 79L,
+            length(unique(d$study_model_id)) == 46L,
+            length(unique(d$model_group)) == 33L,
+            length(unique(d$study_id)) == 35L)
+  stopifnot(all(abs(tapply(d$hierarchical_weight, d$group_stand, sum)-1) < 1e-10))
+  primary <- constants[constants$analysis == "all_observations" &
+                        constants$adjustment == "pooled_category" &
+                        constants$wild_multiplier == "publication", ]
+  stopifnot(nrow(primary) == 3L, !anyDuplicated(primary$group))
+  primary$mean_deviation_percent_of_peak <- 100*primary$mean_deviation
+  primary$ci_lower_percent_of_peak <- 100*primary$ci_lower
+  primary$ci_upper_percent_of_peak <- 100*primary$ci_upper
+  primary$percent_below <- primary$percent_above <- primary$percent_equal <- NA_real_
+  for (i in seq_len(nrow(primary))) {
+    a <- d[d$group_stand == primary$group[i], ]
+    w <- a$hierarchical_weight/sum(a$hierarchical_weight)
+    x <- a$deviation_percent_of_peak
+    stopifnot(abs(sum(w*x)-primary$mean_deviation_percent_of_peak[i]) < 1e-7)
+    primary$percent_below[i] <- 100*sum(w[x < 0])
+    primary$percent_above[i] <- 100*sum(w[x > 0])
+    primary$percent_equal[i] <- 100*sum(w[x == 0])
+  }
+  write.csv(primary, file.path(out, "rodent_primary_magnitude_results.csv"),
+            row.names = FALSE)
+
+  keys <- c("dataset_id", "study_id", "study", "study_model_id", "model_label",
+            "species_short", "group_stand", "age_G")
+  cells <- split(d, interaction(d$dataset_id, d$age_G, drop = TRUE))
+  zz <- do.call(rbind, lapply(cells, function(a) {
+    stopifnot(nrow(unique(a[, keys])) == 1L,
+              length(unique(a$model_group)) == 1L,
+              length(unique(a$postnatal_age_in_days)) == 1L)
+    cbind(a[1, keys, drop = FALSE],
+          n_obs = nrow(a),
+          mean_density_peak_relative = mean(a$disease_peak_relative),
+          normative_peak_relative = mean(a$normative_peak_relative),
+          mean_deviation_percent_peak = mean(a$deviation_percent_of_peak),
+          model_group = a$model_group[1],
+          postnatal_age_in_days = a$postnatal_age_in_days[1])
+  }))
+  zz <- zz[order(zz$dataset_id, zz$age_G), ]
+  rownames(zz) <- NULL
+  stopifnot(nrow(zz) == 220L, sum(zz$n_obs) == 1000L,
+            max(abs(100*(zz$mean_density_peak_relative-zz$normative_peak_relative)-
+                      zz$mean_deviation_percent_peak)) < 1e-7)
+  # Save the dataset-age summaries as a descriptive diagnostic.
+  write.csv(zz[, setdiff(names(zz), c("model_group", "postnatal_age_in_days"))],
+            file.path(out, "rodent_dataset_age_means.csv"), row.names = FALSE)
+  # Table S27b and S28: observation- and consolidated-model-level statistics.
+  wmedian <- function(x,w) {
+    ok <- is.finite(x)&is.finite(w)&w>0
+    x <- x[ok]; w <- w[ok]
+    stopifnot(length(x)>0L)
+    o <- order(x); x <- x[o]; cw <- cumsum(w[o]/sum(w))
+    k <- which(cw>=.5-1e-12)[1L]
+    if (k<length(x)&&abs(cw[k]-.5)<=1e-12) mean(x[c(k,k+1L)]) else x[k]
+  }
+  stats <- function(a,w) {
+    stopifnot(all(w>0),abs(sum(w)-1)<1e-10)
+    x <- a$deviation_percent_of_peak; r <- a$normative_percent_difference
+    med <- wmedian(r,w)
+    data.frame(n_publications=length(unique(a$study_id)),
+      n_datasets=length(unique(a$dataset_id)),n_observations=nrow(a),
+      min_age_G=min(a$age_gestational_periods),max_age_G=max(a$age_gestational_periods),
+      mean_deviation_percent_of_peak=sum(w*x),
+      median_deviation_relative_expected_pct=med,
+      eSD_pp=1.4826*wmedian(abs(r-med),w),
+      above_pct=100*sum(w[x>0]),below_pct=100*sum(w[x<0]),
+      equal_pct=100*sum(w[x==0]))
+  }
+  models <- do.call(rbind,lapply(split(d,paste(d$group_stand,d$model_family,sep="|")),
+    function(a) cbind(data.frame(risk_category=a$group_stand[1],
+               model_group=a$model_family[1],
+               display_model=rodent_model_display(a$group_stand[1],a$model_family[1]),
+               species=paste(sort(unique(a$species_short)),collapse=", "),
+               n_study_models=length(unique(a$study_model_id))),
+               stats(a,a$family_hierarchical_weight))))
+  rownames(models) <- NULL
+  models$direction <- ifelse(models$mean_deviation_percent_of_peak>0,"excess",
+                      ifelse(models$mean_deviation_percent_of_peak<0,"deficit","equal"))
+  models$predominant_observation_direction <-
+    ifelse(models$above_pct>models$below_pct,"excess",
+      ifelse(models$below_pct>models$above_pct,"deficit","equal"))
+  stopifnot(nrow(models)==25L)
+  categories <- do.call(rbind,lapply(split(d,d$group_stand),function(a) {
+    grp <- a$group_stand[1]; m <- models[models$risk_category==grp,]
+    s <- stats(a,a$hierarchical_weight)
+    cbind(data.frame(risk_category=grp),s,
+          n_models=nrow(m),models_excess=sum(m$direction=="excess"),
+          models_deficit=sum(m$direction=="deficit"),
+          models_excess_pct=100*mean(m$direction=="excess"),
+          models_deficit_pct=100*mean(m$direction=="deficit"))
+  }))
+  rownames(categories) <- NULL
+  stopifnot(all(categories$n_models==c(autism=11L,
+                autism_schizophrenia_shared_risk=9L,schizophrenia=5L)[categories$risk_category]),
+            all(categories$models_excess==c(autism=7L,
+                autism_schizophrenia_shared_risk=2L,schizophrenia=0L)[categories$risk_category]))
+  write.csv(models,file.path(out,"rodent_table_S28_consolidated_models.csv"),row.names=FALSE)
+  write.csv(categories,file.path(out,"rodent_table_S27b_descriptive.csv"),row.names=FALSE)
+
+  # Sensitivity: within risk category, publication -> study-specific model ->
+  # dataset -> observation. Equal publication mass is maintained.
+  sensitivity <- do.call(rbind,lapply(split(d,d$group_stand),function(a) {
+    w <- numeric(nrow(a))
+    pubs <- split(seq_len(nrow(a)),a$study_id)
+    for (p in pubs) {
+      mm <- split(p,a$study_model_id[p])
+      for (m in mm) {
+        ds <- split(m,a$dataset_id[m])
+        for (ii in ds) w[ii] <- 1/(length(pubs)*length(mm)*length(ds)*length(ii))
+      }
+    }
+    stopifnot(abs(sum(w)-1)<1e-10,all(w>0))
+    old <- stats(a,a$hierarchical_weight); alt <- stats(a,w)
+    data.frame(risk_category=a$group_stand[1],
+       primary_mean_pct=old$mean_deviation_percent_of_peak,
+       model_balanced_mean_pct=alt$mean_deviation_percent_of_peak,
+       mean_difference_pp=alt$mean_deviation_percent_of_peak-old$mean_deviation_percent_of_peak,
+       primary_above_pct=old$above_pct,model_balanced_above_pct=alt$above_pct,
+       above_difference_pp=alt$above_pct-old$above_pct,
+       below_difference_pp=alt$below_pct-old$below_pct)
+  }))
+  stopifnot(max(abs(sensitivity$mean_difference_pp))<.1,
+            max(abs(c(sensitivity$above_difference_pp,sensitivity$below_difference_pp)))<.7)
+  write.csv(sensitivity,file.path(out,"rodent_model_weight_sensitivity.csv"),row.names=FALSE)
+  print(primary[,c("group","mean_deviation_percent_of_peak","ci_lower_percent_of_peak",
+                  "ci_upper_percent_of_peak","p_two_sided","percent_below","percent_above")],row.names=FALSE)
+  print(categories,row.names=FALSE)
+  print(sensitivity,row.names=FALSE)
+  invisible(list(primary=primary,dataset_age_means=zz,models=models,
+                 categories=categories,weight_sensitivity=sensitivity))
+}
+run_rodent_results_checkpoint(project_root=project_root)
+```
+
+## 13. Rodent disease: main-manuscript and supplementary figures
+
+Figure 5i displays all 1,000 individual rodent observations with species-specific
+normative GAM trajectories and pointwise 95% confidence intervals. Figure 5j
+displays the pooled weighted mean deviations and publication-level bootstrap
+95% confidence intervals, together with counts of consolidated model groups
+classified by the sign of their weighted mean deviation. Figure 5k displays the
+25 model-specific weighted means. The split-color marker identifies the
+maternal Ube3a loss-of-function model, for which the developmental shift from
+excess to deficit is supported by the exploratory age-dependence analysis.
+Figure S14 compares the two reference approaches. No normative model or
+bootstrap is refitted for these plots.
+
+```{r 08-rodent-figure-helper}
+# Rodent plotting and weighting utilities.
+rodent_read <- function(path) read.csv(path, stringsAsFactors = FALSE,
+                                      fileEncoding = "UTF-8")
+rodent_write <- function(x, path) {
+  write.csv(x, path, row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+rodent_groups <- c("schizophrenia", "autism_schizophrenia_shared_risk", "autism")
+rodent_counts <- c(211L, 360L, 429L)
+
+# Partition without rounding numeric age keys or relying on factor sort order.
+rodent_indices <- function(d, keys) {
+  if (!nrow(d)) return(list())
+  stopifnot(all(keys %in% names(d)), !anyNA(d[, keys, drop = FALSE]))
+  ids <- lapply(d[, keys, drop = FALSE], function(x) match(x, unique(x)))
+  codes <- do.call(paste, c(ids, sep = ":"))
+  split(seq_len(nrow(d)), factor(codes, levels = unique(codes)))
+}
+rodent_weights <- function(d) {
+  stopifnot(nrow(d) > 0L)
+  pubs <- unique(d$study_id)
+  w <- numeric(nrow(d))
+  for (p in pubs) {
+    ii <- which(d$study_id == p)
+    ds <- unique(d$dataset_id[ii])
+    for (k in ds) {
+      jj <- ii[d$dataset_id[ii] == k]
+      w[jj] <- 1/(length(pubs)*length(ds)*length(jj))
+    }
+  }
+  stopifnot(abs(sum(w)-1) < 1e-10,
+            all(abs(tapply(w, d$study_id, sum)-1/length(pubs)) < 1e-10))
+  w
+}
+rodent_validate <- function(d) {
+  stopifnot(nrow(d) == 1000L, !anyDuplicated(d$id),
+            length(unique(d$study_id)) == 35L,
+            length(unique(d$dataset_id)) == 79L,
+            length(unique(d$study_model_id)) == 46L,
+            length(unique(d$model_group)) == 33L,
+            all(as.integer(table(factor(d$group_stand, levels = rodent_groups))) ==
+                  rodent_counts),
+            !anyNA(d[, c("group_stand", "model_group", "age_G",
+                         "deviation_percent_of_peak")]),
+            all(d$age_G >= 1),
+            all(abs(d$deviation_percent_of_peak) < 150))
+  for (i in rodent_indices(d, "dataset_id")) {
+    stopifnot(nrow(unique(d[i, c("study_id", "species_short", "group_stand",
+                                "model_group", "study_model_id")])) == 1L)
+  }
+  for (i in rodent_indices(d, "group_stand")) {
+    stopifnot(max(abs(rodent_weights(d[i, ])-d$hierarchical_weight[i])) < 1e-10)
+  }
+}
+rodent_alpha <- function(col, alpha = 1) grDevices::adjustcolor(col, alpha.f = alpha)
+
+# Vector artwork in physical inches, with bottom-left as origin. Font sizes
+# remain in points, as in the human figure code. No external plotting program.
+rodent_canvas <- function() {
+  u <- function(x) grid::unit(x, "inches")
+  font <- "Arial"
+  list(
+    text = function(x, y, label, size = 7, col = "#222222",
+                    bold = FALSE, just = c("centre", "centre"), rot = 0) {
+      grid::grid.text(label, u(x), u(y), just = just, rot = rot,
+                       gp = grid::gpar(fontfamily = font, fontsize = size,
+                                      col = col, fontface = if (bold) "bold" else "plain"))
+    },
+    seg = function(x0, y0, x1, y1, col = "#222222", lwd = .8, lty = 1) {
+      grid::grid.segments(u(x0), u(y0), u(x1), u(y1),
+                          gp = grid::gpar(col = col, lwd = lwd, lty = lty,
+                                         lineend = "butt"))
+    },
+    line = function(x, y, col = "#222222", lwd = .8, lty = 1) {
+      grid::grid.lines(u(x), u(y),
+                       gp = grid::gpar(col = col, lwd = lwd, lty = lty))
+    },
+    rect = function(x0, y0, x1, y1, fill, col = NA, lwd = .6) {
+      grid::grid.rect(u((x0+x1)/2), u((y0+y1)/2), u(abs(x1-x0)), u(abs(y1-y0)),
+                       gp = grid::gpar(fill = fill, col = col, lwd = lwd))
+    },
+    poly = function(x, y, fill) {
+      grid::grid.polygon(u(x), u(y), gp = grid::gpar(fill = fill, col = NA))
+    },
+    point = function(x, y, fill, pch = 21, size = 3, col = NA, lwd = .5) {
+      if (length(x)) grid::grid.points(u(x), u(y), pch = pch,
+          size = grid::unit(size, "bigpts"),
+          gp = grid::gpar(fill = fill, col = col, lwd = lwd))
+    },
+    gene_label = function(x, y, gene, suffix, size = 6.5, side = 1) {
+      gp_gene <- grid::gpar(fontfamily = font, fontsize = size, fontface = "italic")
+      gp_suffix <- grid::gpar(fontfamily = font, fontsize = size, fontface = "plain")
+      w_gene <- grid::convertWidth(grid::grobWidth(grid::textGrob(gene, gp = gp_gene)),
+                                   "inches", valueOnly = TRUE)
+      w_suffix <- grid::convertWidth(grid::grobWidth(grid::textGrob(suffix, gp = gp_suffix)),
+                                     "inches", valueOnly = TRUE)
+      gap <- .016
+      x0 <- if (side < 0) x-w_gene-gap-w_suffix else x
+      grid::grid.text(gene, u(x0), u(y), just = c("left", "centre"), gp = gp_gene)
+      grid::grid.text(suffix, u(x0+w_gene+gap), u(y),
+                       just = c("left", "centre"), gp = gp_suffix)
+    },
+    split_point = function(x, y, left_fill, right_fill, size = 4.6) {
+      r <- size/144
+      theta <- seq(pi/2, 3*pi/2, length.out = 65)
+      grid::grid.polygon(u(c(x, x+r*cos(theta))), u(c(y, y+r*sin(theta))),
+                         gp = grid::gpar(fill = left_fill, col = NA))
+      theta <- seq(-pi/2, pi/2, length.out = 65)
+      grid::grid.polygon(u(c(x, x+r*cos(theta))), u(c(y, y+r*sin(theta))),
+                         gp = grid::gpar(fill = right_fill, col = NA))
+    }
+  )
+}
+rodent_panel <- function(x0, y0, w, h, xr, yr, logx = FALSE) {
+  tx <- if (logx) log else identity
+  xlim <- tx(xr)
+  list(x = function(x) x0+w*(tx(x)-xlim[1])/diff(xlim),
+       y = function(y) y0+h*(y-yr[1])/diff(yr),
+       left = x0, right = x0+w, bottom = y0, top = y0+h)
+}
+rodent_axes <- function(cv, p, xt = numeric(), yt = numeric(),
+                        xlab = as.character(xt), ylab = as.character(yt),
+                        ticksize = 6.8, showx = TRUE, showy = TRUE,
+                        drawleft = TRUE, tick_length = .042) {
+  cv$seg(p$left, p$bottom, p$right, p$bottom)
+  if (drawleft) cv$seg(p$left, p$bottom, p$left, p$top)
+  if (length(xt)) {
+    cv$seg(p$x(xt), p$bottom, p$x(xt), p$bottom-tick_length)
+    if (showx) cv$text(p$x(xt), p$bottom-.087, xlab, size = ticksize)
+  }
+  if (length(yt) && drawleft) {
+    cv$seg(p$left, p$y(yt), p$left-tick_length, p$y(yt))
+    if (showy) cv$text(p$left-.075, p$y(yt), ylab, size = ticksize,
+                        just = c("right", "centre"))
+  }
+}
+rodent_legend <- function(cv, entries, x, y, size = 7, centered = TRUE,
+                          gap = .15) {
+  # Measure real font widths to keep legend entries from overlapping.
+  widths <- vapply(entries, function(e) {
+    grid::convertWidth(grid::grobWidth(grid::textGrob(e$label,
+      gp = grid::gpar(fontfamily = "Arial", fontsize = size))), "inches",
+      valueOnly = TRUE)
+  }, numeric(1)) + .21
+  start <- if (centered) x - (sum(widths)+gap*(length(widths)-1))/2 else x
+  for (j in seq_along(entries)) {
+    e <- entries[[j]]
+    if (identical(e$type, "line")) {
+      cv$seg(start, y, start+.14, y, e$col, lwd = 3)
+    } else if (identical(e$type, "box")) {
+      cv$rect(start, y-.038, start+.14, y+.038, e$col)
+    } else {
+      cv$point(start+.07, y, e$col, pch = if (is.null(e$pch)) 21 else e$pch,
+               size = 4.2)
+    }
+    cv$text(start+.18, y, e$label, size = size, just = c("left", "centre"))
+    start <- start+widths[j]+gap
+  }
+}
+rodent_save <- function(out, stem, width, height, draw, dpi = 240) {
+  stopifnot(capabilities("cairo"))
+  dir.create(out, recursive = TRUE, showWarnings = FALSE)
+  for (ext in c("pdf", "svg", "png")) {
+    path <- file.path(out, paste0(stem, ".", ext))
+    if (ext == "pdf") {
+      grDevices::cairo_pdf(path, width = width, height = height,
+                           family = "Arial", bg = "white", onefile = TRUE)
+    } else if (ext == "svg") {
+      grDevices::svg(path, width = width, height = height,
+                     family = "Arial", bg = "white", onefile = TRUE)
+    } else {
+      grDevices::png(path, width = width, height = height, units = "in",
+                      res = dpi, type = "cairo", family = "Arial", bg = "white")
+    }
+    tryCatch({
+      grid::grid.newpage()
+      draw(rodent_canvas())
+    }, finally = grDevices::dev.off())
+    stopifnot(file.exists(path), file.info(path)$size > 0)
+  }
+}
+
+run_rodent_native_figures <- function(project_root = ".") {
+  results <- file.path(project_root, "Data", "derived", "disease_trajectories")
+  models <- file.path(project_root, "Data", "derived", "normative_landmarks")
+  out <- file.path(project_root, "Figures", "generated", "Figure 5 components")
+  d <- rodent_read(file.path(results, "rodent_normative_percentile_observations.csv"))
+  rodent_validate(d)
+  primary <- rodent_read(file.path(results, "rodent_primary_magnitude_results.csv"))
+  counts <- rodent_read(file.path(results, "rodent_table_S27b_descriptive.csv"))
+  model_means <- rodent_read(file.path(results, "rodent_table_S28_consolidated_models.csv"))
+  age_tests <- rodent_read(file.path(results, "rodent_table_S29_age_dependence.csv"))
+  harmonized <- rodent_read(file.path(results, "rodent_harmonized_observations.csv"))
+  stopifnot(nrow(primary) == 3L, nrow(counts) == 3L, nrow(model_means) == 25L,
+            nrow(age_tests) == 25L, nrow(harmonized) == nrow(d),
+            setequal(harmonized$id, d$id),
+            setequal(primary$group, rodent_groups),
+            setequal(counts$risk_category, rodent_groups),
+            !anyDuplicated(primary$group), !anyDuplicated(counts$risk_category),
+            !anyDuplicated(model_means[, c("risk_category", "model_group")]))
+  primary <- primary[match(rodent_groups, primary$group), ]
+  counts <- counts[match(rodent_groups, counts$risk_category), ]
+  stopifnot(all(primary$observations == rodent_counts),
+            all(counts$n_models == c(5L, 9L, 11L)),
+            all(counts$models_deficit == c(5L, 7L, 4L)),
+            all(counts$models_excess == c(0L, 2L, 7L)),
+            all(is.finite(primary$p_two_sided)))
+  for (k in seq_along(rodent_groups)) {
+    group <- rodent_groups[k]
+    a <- d[d$group_stand == group, ]
+    m <- model_means[model_means$risk_category == group, ]
+    stopifnot(abs(sum(a$hierarchical_weight*a$deviation_percent_of_peak) -
+                  primary$mean_deviation_percent_of_peak[k]) < 1e-7,
+              primary$ci_lower_percent_of_peak[k] <= primary$mean_deviation_percent_of_peak[k],
+              primary$mean_deviation_percent_of_peak[k] <= primary$ci_upper_percent_of_peak[k],
+              nrow(m) == counts$n_models[k],
+              sum(m$mean_deviation_percent_of_peak < 0) == counts$models_deficit[k],
+              sum(m$mean_deviation_percent_of_peak > 0) == counts$models_excess[k],
+              all(m$mean_deviation_percent_of_peak != 0))
+  }
+  for (k in seq_len(nrow(model_means))) {
+    m <- model_means[k, ]
+    a <- harmonized[harmonized$group_stand == m$risk_category &
+                      harmonized$model_family == m$model_group, ]
+    stopifnot(nrow(a) == m$n_observations,
+              abs(sum(a$family_hierarchical_weight) - 1) < 1e-10,
+              abs(sum(a$family_hierarchical_weight*a$deviation_percent_of_peak) -
+                    m$mean_deviation_percent_of_peak) < 1e-7)
+  }
+
+  # Read the archived R prediction object.
+  ref <- readRDS(file.path(models, "Figure2_plot_data.rds"))
+  g <- ref$trajectories
+  s <- ref$scale_summary
+  curves <- lapply(c("mouse", "rat"), function(sp) {
+    a <- g[as.character(g$species_short) == sp, ]
+    a <- a[order(a$x), ]
+    sc <- s[as.character(s$species_short) == sp, ]
+    stopifnot(nrow(sc) == 1L, min(a$x) <= 0, max(a$x) >= log(15))
+    lo <- sc$prepeak_min_height
+    amp <- sc$primary_peak_height-lo
+    v <- d[d$species_short == sp, ]
+    stopifnot(amp > 0,
+              max(abs(approx(a$x, (a$y_arb_mmnorm-lo)/amp,
+                             xout = log(v$age_G))$y-v$normative_peak_relative)) < 1e-7)
+    gx <- sort(unique(c(0, a$x[a$x > 0 & a$x < log(15)], log(15))))
+    data.frame(age = exp(gx),
+      y = approx(a$x, (a$y_arb_mmnorm-lo)/amp, xout = gx)$y,
+      lwr = approx(a$x, (a$lwr-lo)/amp, xout = gx)$y,
+      upr = approx(a$x, (a$upr-lo)/amp, xout = gx)$y)
+  })
+  names(curves) <- c("mouse", "rat")
+  cols <- setNames(c("#5096BF", "#9D8ABD", "#D99A45"), rodent_groups)
+  labels <- setNames(c("SZ", "Shared", "ASD"), rodent_groups)
+  deficit_col <- "#435F6C"
+  excess_col <- "#83A783"
+  spcols <- c(mouse = "#202020", rat = "#777777")
+  shapes <- c(mouse = 21, rat = 24)
+  sizes <- c(mouse = sqrt(5.8), rat = sqrt(8.8))
+  set.seed(27L)
+  d <- d[sample.int(nrow(d)), ]
+  stopifnot(all(d$disease_peak_relative >= -.75 & d$disease_peak_relative <= 2.35))
+
+  # Panel i: individual observations and archived normative trajectories.
+  draw_i <- function(cv) {
+    cv$text(.05, 2.22, "i", size = 8, bold = TRUE)
+    cv$text(1.32, 2.22, "Rodent synaptic density", size = 7.5, bold = TRUE)
+    p <- rodent_panel(.43, .37, 1.82, 1.58, c(.88, 15), c(-.75, 2.35), TRUE)
+    ticks <- c(1, 2, 3, 5, 10, 15)
+    cv$seg(p$x(ticks), p$bottom, p$x(ticks), p$top, "#DADADA", .4)
+    cv$seg(p$x(1), p$bottom, p$x(1), p$top, "#555555", .8, 2)
+    cv$text(p$x(1), p$top+.125, "Birth", size = 6.8)
+    for (sp in names(curves)) {
+      a <- curves[[sp]]
+      cv$poly(p$x(c(a$age, rev(a$age))), p$y(c(a$lwr, rev(a$upr))),
+              rodent_alpha(spcols[sp], .18))
+    }
+    for (group in rev(rodent_groups)) for (sp in names(curves)) {
+      a <- d[d$species_short == sp & d$group_stand == group, ]
+      cv$point(p$x(a$age_G), p$y(a$disease_peak_relative),
+               rodent_alpha(cols[group], .72), pch = shapes[sp], size = sizes[sp],
+               col = "white", lwd = .15)
+    }
+    for (sp in names(curves)) {
+      a <- curves[[sp]]
+      cv$line(p$x(a$age), p$y(a$y), spcols[sp], 1.25)
+    }
+    rodent_axes(cv, p, ticks, seq(-.5, 2, .5),
+                ylab = sprintf("%.1f", seq(-.5, 2, .5)))
+    cv$text(.095, mean(c(p$bottom, p$top)), "Synaptic density (relative to peak)",
+            rot = 90)
+    cv$text(1.34, .10, "Age (gestational periods after conception)", size = 6.8)
+    rodent_legend(cv, list(list(label = "Mouse", col = spcols["mouse"], pch = 21),
+                           list(label = "Rat", col = spcols["rat"], pch = 24)),
+                  x = 1.45, y = 2.055, size = 6.8, gap = .09)
+    for (k in seq_along(rodent_groups)) {
+      cv$text(p$x(5.3), p$y(c(2.0, 1.76, 1.52)[k]),
+              c("SZ-risk", "Shared-risk", "ASD-risk")[k],
+              col = cols[k], bold = TRUE, size = 7, just = c("left", "centre"))
+    }
+  }
+
+  # Panel j: publication-level bootstrap intervals and consolidated model counts.
+  draw_j <- function(cv) {
+    cv$text(.04, 2.22, "j", size = 8, bold = TRUE)
+    cv$text(1.07, 2.22, "Magnitude & direction of deviations", size = 7.2, bold = TRUE)
+    cv$text(.62, 1.94, "Weighted mean\ndeviation", size = 7)
+    cv$text(1.63, 1.94, "Direction of\nmodel-level means", size = 7)
+    p <- rodent_panel(.08, .37, 1.13, 1.35, c(-26, 7), c(0, 3.3))
+    yy <- c(1.55, 1.11, .67)
+    cv$seg(p$x(0), p$bottom, p$x(0), p$top, "#8A8A8A", .9, 2)
+    rodent_axes(cv, p, c(-20, -10, 0), drawleft = FALSE)
+    cv$text(.65, .10, "(% of peak)", size = 7)
+    bx <- 1.27
+    bw <- .75
+    for (k in seq_along(rodent_groups)) {
+      m <- primary[k, ]
+      stopifnot(m$ci_lower_percent_of_peak >= -26, m$ci_upper_percent_of_peak <= 7)
+      x <- m$mean_deviation_percent_of_peak
+      lo <- p$x(m$ci_lower_percent_of_peak)
+      hi <- p$x(m$ci_upper_percent_of_peak)
+      cv$seg(lo, yy[k], hi, yy[k], cols[k], 1.4)
+      cv$seg(c(lo, hi), yy[k]-.025, c(lo, hi), yy[k]+.025, cols[k], 1.4)
+      cv$point(p$x(x), yy[k], cols[k], size = 4.6)
+      cv$text(p$x(x), yy[k]+.105, labels[k], col = cols[k], size = 7, bold = TRUE)
+      cv$text(p$x(x), yy[k]-.105, format_mean_deviation(x, m$p_two_sided),
+              col = cols[k], size = 6.8, bold = TRUE)
+
+      n <- counts$n_models[k]
+      nd <- counts$models_deficit[k]
+      ne <- counts$models_excess[k]
+      split_x <- bx+bw*nd/n
+      if (nd > 0) {
+        cv$rect(bx, yy[k]-.115, split_x, yy[k]+.115, deficit_col)
+        cv$text((bx+split_x)/2, yy[k], sprintf("%d/%d", nd, n),
+                size = 7, bold = TRUE, col = "white")
+      }
+      if (ne > 0) {
+        cv$rect(split_x, yy[k]-.115, bx+bw, yy[k]+.115, excess_col)
+        cv$text((split_x+bx+bw)/2, yy[k], sprintf("%d/%d", ne, n), size = 7, bold = TRUE)
+      }
+    }
+    cv$rect(1.38, .345, 1.46, .425, deficit_col)
+    cv$text(1.50, .385, "Deficit", size = 6.8, just = c("left", "centre"))
+    cv$rect(1.38, .195, 1.46, .275, excess_col)
+    cv$text(1.50, .235, "Excess", size = 6.8, just = c("left", "centre"))
+  }
+
+  # Panel k: fixed label placement; all plotted values come from Table S28.
+  # Patterns identify the consolidated perturbations independently of row order.
+  # The row and horizontal offset fields control annotation placement only.
+  model_layout <- data.frame(
+    risk_category = rep(rodent_groups, c(5L, 9L, 11L)),
+    pattern = c("nr1|grin1", "kalrn", "c4", "erbb4", "nbla|basolateral|neonatal.*bla",
+                "perinatal.*(oxygen|o2|hypox)", "disc1", "reeler|reln",
+                "post.wean|social isolation", "poly", "neurod2",
+                "neonatal.*(separation|isolation)", "15q11", "lps",
+                "fmr1", "tbr1", "15q11", "prenatal.*vpa|valproic",
+                "syngap1", "mecp2.*(overexpression|transgene|duplication|oe|tg)",
+                "ube3a", "tsc1", "tsc2",
+                "mecp2.*(loss|deficien|knockout|lof|null|ko)", "dscam"),
+    label = c("NR1 KO", "Kalrn KO", "C4 OE", "Erbb4 KO", "nBLA les.",
+              "Perinatal O2 dep.", "Disc1 KD", "Reln het.", "Post-wean. isol.",
+              "MIA (poly(I:C))", "Neurod2 KO", "Neonatal sep./isol.",
+              "Mat.15q11–13 dup.", "MIA (LPS)", "Fmr1 KO", "Tbr1 LOF",
+              "Pat.15q11–13 dup.", "Prenatal VPA", "Syngap1 haplo.",
+              "Mecp2 OE", "Ube3a mat. LOF", "Tsc1 LOF", "Tsc2 LOF",
+              "Mecp2 LOF", "Dscam LOF"),
+    row = c(1, 2, 2, 3, 3, 4.25, 5.25, 6.25, 6.25, 7.25, 8.25, 8.25,
+            9.25, 10.25, 11.35, 11.85, 12.35, 13.35, 13.35, 14.35, 14.85,
+            15.35, 16.35, 16.85, 17.35),
+    offset = c(-2.5,-3,-2.5,-3,-3,-3,2.5,-19,3,-2.5,-25,3,-2.5,-25,
+               15,3,2.5,3,2.5,3,3,15,3,-4,-3),
+    stringsAsFactors = FALSE
+  )
+  model_key <- tolower(paste(model_means$display_model, model_means$model_group))
+  model_index <- vapply(seq_len(nrow(model_layout)), function(k) {
+    ii <- which(model_means$risk_category == model_layout$risk_category[k] &
+                  grepl(model_layout$pattern[k], model_key, perl = TRUE))
+    if (length(ii) != 1L)
+      stop("Model label must identify exactly one consolidated group: ", model_layout$label[k])
+    ii
+  }, integer(1))
+  stopifnot(length(unique(model_index)) == nrow(model_means))
+  model_layout$mean <- model_means$mean_deviation_percent_of_peak[model_index]
+  model_layout$model_group <- model_means$model_group[model_index]
+  stopifnot(all(model_layout$mean >= -60 & model_layout$mean <= 40))
+
+  u <- model_layout[model_layout$label == "Ube3a mat. LOF", ]
+  ua <- age_tests[age_tests$risk_category == u$risk_category &
+                    age_tests$model_group == u$model_group, ]
+  ud <- harmonized[harmonized$group_stand == u$risk_category &
+                     harmonized$model_family == u$model_group, ]
+  stopifnot(nrow(ua) == 1L, is.finite(ua$p_fdr_spline_vs_constant),
+            ua$p_fdr_spline_vs_constant <= .05,
+            sum(age_tests$p_fdr_spline_vs_constant <= .05, na.rm = TRUE) == 1L,
+            nrow(ud) > 0L)
+  # Verify an earlier positive and later negative sampled-age mean.
+  u_age <- sort(unique(ud$age_G))
+  u_mean <- vapply(u_age, function(age) {
+    a <- ud[ud$age_G == age, ]
+    weighted.mean(a$deviation_percent_of_peak, a$family_hierarchical_weight)
+  }, numeric(1))
+  stopifnot(any(u_mean > 0), any(u_mean < 0),
+            min(u_age[u_mean > 0]) < max(u_age[u_mean < 0]))
+
+  model_plot_label <- function(cv, x, y, label, side) {
+    gene <- sub(" .*$", "", label)
+    italic_genes <- c("Kalrn", "Erbb4", "Disc1", "Reln", "Neurod2", "Fmr1",
+                      "Tbr1", "Syngap1", "Mecp2", "Ube3a", "Tsc1", "Tsc2", "Dscam")
+    if (gene %in% italic_genes) {
+      cv$gene_label(x, y, gene, substring(label, nchar(gene)+2L), size = 6.5, side = side)
+    } else {
+      cv$text(x, y, label, size = 6.5, just = c(if (side < 0) "right" else "left", "centre"))
+    }
+  }
+
+  draw_k <- function(cv) {
+    cv$text(.06, 2.22, "k", size = 8, bold = TRUE)
+    cv$text(1.57, 2.22, "Model-specific synaptic phenotypes (% of peak)",
+            size = 7.25, bold = TRUE)
+    p <- rodent_panel(.31, .37, 2.48, 1.69, c(-60, 40), c(0, 18))
+    yrow <- function(row) p$top-(row-.35)*(p$top-p$bottom)/18
+    cv$seg(p$x(0), p$bottom, p$x(0), p$top, "#888888", .9, 2)
+    for (v in c(3.625, 10.8)) {
+      cv$seg(p$left, yrow(v), p$right, yrow(v), "#D7D7D7", .55)
+    }
+    cv$text(.16, yrow(2), "SZ", col = cols[1], size = 7, bold = TRUE, rot = 90)
+    cv$text(.16, yrow(7.3), "Shared", col = cols[2], size = 7, bold = TRUE, rot = 90)
+    cv$text(.16, yrow(14.3), "ASD", col = cols[3], size = 7, bold = TRUE, rot = 90)
+    for (k in seq_len(nrow(model_layout))) {
+      m <- model_layout[k, ]
+      xp <- p$x(m$mean)
+      yp <- yrow(m$row)
+      xt <- p$x(m$mean+m$offset)
+      side <- sign(m$offset)
+      # Leader lines connect the data point to its label.
+      cv$seg(xp+side*.027, yp, xt-side*.014, yp, "#777777", .45)
+      if (m$label == "Ube3a mat. LOF") {
+        cv$split_point(xp, yp, excess_col, deficit_col, size = 4.5)
+      } else {
+        cv$point(xp, yp, if (m$mean < 0) deficit_col else excess_col, size = 4.5)
+      }
+      model_plot_label(cv, xt, yp, m$label, side)
+    }
+    rodent_axes(cv, p, seq(-60, 40, 20), drawleft = FALSE)
+  }
+
+  # Individual vector panels and a combined row use the same physical scale.
+  panel_widths <- c(i = 2.35, j = 2.05, k = 2.85)
+  panel_height <- 2.36
+  rodent_save(out, "Figure5i_rodent_synaptic_density", panel_widths["i"], panel_height, draw_i)
+  rodent_save(out, "Figure5j_rodent_magnitude_and_direction", panel_widths["j"], panel_height, draw_j)
+  rodent_save(out, "Figure5k_rodent_model_specific_phenotypes", panel_widths["k"], panel_height, draw_k)
+  draw_row <- function(cv) {
+    starts <- c(0, cumsum(panel_widths)[1:2])
+    funcs <- list(draw_i, draw_j, draw_k)
+    for (k in seq_along(funcs)) {
+      grid::pushViewport(grid::viewport(x = grid::unit(starts[k], "inches"),
+        y = grid::unit(0, "inches"), width = grid::unit(panel_widths[k], "inches"),
+        height = grid::unit(panel_height, "inches"), just = c("left", "bottom")))
+      funcs[[k]](cv)
+      grid::popViewport()
+    }
+  }
+  rodent_save(out, "Figure5_rodent_panels_i-k", sum(panel_widths), panel_height, draw_row)
+
+  # Verify and display the same publication-balanced reference agreement as Section 8.
+  w <- rodent_weights(d)
+  x <- d$within_study_percent_difference; y <- d$normative_percent_difference
+  ok <- is.finite(x)&is.finite(y)
+  stopifnot(sum(ok)==998L, all(!ok == as.logical(d$nonpositive_normative_reference)))
+  paired <- d[ok, ]; x <- x[ok]; y <- y[ok]; w <- w[ok]/sum(w[ok])
+  wmedian <- function(x,w) {
+    o <- order(x, method="radix"); x <- x[o]; w <- w[o]/sum(w)
+    cw <- cumsum(w); k <- which(cw >= .5-1e-12)[1]
+    if (abs(cw[k]-.5)<=1e-12 && k<length(x)) mean(x[k:(k+1)]) else x[k]
+  }
+  wrank <- function(x,w) {
+    o <- order(x,method="radix"); a <- x[o]; b <- w[o]
+    r <- cumsum(b)-b/2
+    for (v in unique(a[duplicated(a)])) r[a==v] <- sum(b[a<v])+sum(b[a==v])/2
+    ans <- numeric(length(x)); ans[o] <- r; ans
+  }
+  rx <- wrank(x,w); ry <- wrank(y,w)
+  rx <- rx-sum(w*rx); ry <- ry-sum(w*ry)
+  concordance <- 100*sum(w[sign(x)==sign(y)])
+  mad <- wmedian(abs(x-y),w)
+  rho <- sum(w*rx*ry)/sqrt(sum(w*rx^2)*sum(w*ry^2))
+  ag <- rodent_read(file.path(results,"rodent_reference_agreement.csv"))
+  ag <- ag[ag$label=="all", , drop=FALSE]
+  stopifnot(nrow(ag)==1L, ag$n==998L,
+            max(abs(c(ag$concordance-concordance,ag$median_absolute_difference-mad,
+                      ag$spearman-rho)))<1e-7)
+  stopifnot(min(x,y)>=-105,max(x,y)<=215)
+  # Figure S14: same layout and risk-category colors as the human agreement panel.
+  draw_agreement <- function(cv) {
+    p <- rodent_panel(.815,.776,2.396,2.396,c(-105,215),c(-105,215))
+    cv$rect(p$x(-105),p$y(0),p$x(0),p$y(215),"#E9E9E9")
+    cv$rect(p$x(0),p$y(-105),p$x(215),p$y(0),"#E9E9E9")
+    cv$seg(p$x(-105),p$y(-105),p$x(215),p$y(215),"#777777",.8,2)
+    cv$seg(p$left,p$y(0),p$right,p$y(0),"#777777",.65)
+    cv$seg(p$x(0),p$bottom,p$x(0),p$top,"#777777",.65)
+    agreement_cols <- c(autism="#E99429", schizophrenia="#43A1CE",
+                        autism_schizophrenia_shared_risk="#B09AC8")
+    cv$point(p$x(x),p$y(y),rodent_alpha(agreement_cols[paired$group_stand],.72),
+             pch=21,size=2.9,col="white",lwd=.20)
+    rodent_axes(cv,p,c(-100,0,100,200),c(-100,0,100,200),ticksize=8.7)
+    cv$text(mean(c(p$left,p$right)),3.51,"Agreement between references",size=10.4,bold=TRUE)
+    cv$text(mean(c(p$left,p$right)),.41,"Within-study deviation (%)",size=9)
+    cv$text(.28,mean(c(p$bottom,p$top)),"Normative deviation (%)",size=9,rot=90)
+    cv$text(p$left+.093,p$top-.105,
+            sprintf("Concordance: %.1f%%\nMedian abs. difference: %.1f pp\nWeighted Spearman ρ: %.2f",
+                    concordance,mad,rho),size=8.5,just=c("left","top"))
+    xx <- c(1.63,2.10,2.50)
+    cv$point(xx,rep(.90,3),unname(agreement_cols),pch=21,size=3.1,col="white",lwd=.2)
+    for (k in seq_along(xx)) cv$text(xx[k]+.07,.90,c("ASD","SZ","Shared-risk")[k],
+                                       size=8,just=c("left","centre"))
+  }
+  rodent_save(out,"rodent_reference_agreement_supplement",3.62,3.88,draw_agreement,dpi=600)
+  message("Generated Figure 5i–k from ", nrow(d), " observations and ",
+          nrow(model_means), " consolidated model groups.")
+  message(sprintf("Pooled agreement: %.8f%%, MAD %.8f pp, rho %.8f",concordance,mad,rho))
+  invisible(TRUE)
+}
+
+run_rodent_native_figures(project_root = project_root)
+```
+
+## 14. Rodent disease: exploratory dispersion comparisons
+
+Reproduce Table S27c using eSD (1.4826 times the hierarchical-weighted median
+absolute deviation) of original-unit percentage differences, not the peak-amplitude
+relative regression outcome. Compare ASD and SZ rodent observations with their
+human disease groups and with normative rodent observations restricted to the
+species- and risk-category-specific age windows. Conditional GAM coefficient
+simulations are paired with publication-level resampling across the union of
+publications. The 95% uncertainty intervals are the empirical 2.5th and 97.5th
+percentiles of differences in eSD; approximate two-sided P values double the
+smaller tail proportion relative to zero. These are exploratory comparisons,
+not tests of equivalence. The full output retains pooled age-window and
+fixed-reference comparisons for sensitivity/diagnostic purposes.
+
+```{r 08-rodent-dispersion-comparisons}
+run_dispersion_comparisons <- function(project_root='.', B=50000L,
+                                       seed=20261229L, batch=100L) {
+  stopifnot(requireNamespace('mgcv', quietly=TRUE), B>=100L, batch>=1L)
+  derived <- file.path(project_root,'Data','derived')
+  ddir <- file.path(derived,'disease_trajectories')
+  mdir <- file.path(derived,'normative_landmarks')
+  pd <- readRDS(file.path(mdir,'Figure2_plot_data.rds'))
+  mf <- readRDS(file.path(mdir,'Figure2_model_fits.rds'))
+  ob <- pd$observations
+  ob$publication_id <- as.character(ob$publication_id)
+  lut <- ob[!duplicated(ob$dataset_id), ]
+  stopifnot(!anyDuplicated(lut$dataset_id))
+  read_obs <- function(name) read.csv(file.path(ddir,paste0(name,'_normative_percentile_observations.csv')),stringsAsFactors=FALSE)
+  h <- read_obs('human'); h$species_short <- 'human'; r <- read_obs('rodent')
+  lab <- c(autism='ASD',schizophrenia='SZ',autism_schizophrenia_shared_risk='shared-risk')
+  # One row per original observation, with one reference dataset ID for alignment.
+  disease <- function(d,name) {
+    j <- match(d$control_dataset_id,lut$dataset_id); stopifnot(!anyNA(j))
+    data.frame(label=paste(name,unname(lab[d$group_stand])),species=as.character(d$species_short),
+      publication=lut$publication_id[j],dataset=d$dataset_id,ref_dataset=d$control_dataset_id,
+      model_age=d$age_G,display_age=d$age_gestational_periods,raw=d$disease_value,
+      archived_ratio=d$normative_percent_difference,archived_weight=d$hierarchical_weight,
+      stringsAsFactors=FALSE)
+  }
+  cases <- rbind(disease(h,'human'),disease(r,'rodent'))
+  stopifnot(nrow(cases)==1150L)
+  # Select normative observations by species using the gestational-age values
+  # stored in Script 04 and the pooled disease age range. Using conceptional age
+  # divided by gestation rather than the archived display-age variable changes
+  # rodent normative eSD by approximately 0.1 percentage points.
+  norm <- data.frame(label=paste(ifelse(ob$species_short=='human','human','rodent'),'normative'),
+    species=as.character(ob$species_short),publication=ob$publication_id,dataset=ob$dataset_id,
+    ref_dataset=ob$dataset_id,model_age=ob$conc_age_devby_gest_period,display_age=ob$x,
+    raw=ob$y_orig,archived_ratio=NA_real_,archived_weight=NA_real_,stringsAsFactors=FALSE)
+  norm <- norm[norm$species %in% unique(cases$species),]
+  within_range <- function(d, n) {
+    keep <- rep(FALSE,nrow(n))
+    for(sp in unique(d$species)) {
+      age <- d$display_age[d$species==sp];keep <- keep | (n$species==sp & n$display_age>=min(age) & n$display_age<=max(age))
+    }
+    keep
+  }
+  norm <- norm[within_range(cases,norm),]
+  all <- rbind(cases,norm)
+  groups <- split(seq_len(nrow(all)),all$label)
+  # Species- and risk-category-specific normative age windows (primary rodent comparisons).
+  for(g in unique(cases$label)) {
+    ii <- which(all$label==g); prefix <- sub(' .*','',g); suffix <- sub('^[^ ]+ ','',g)
+    ni <- which(all$label==paste(prefix,'normative'))
+    groups[[paste(prefix,'normative for',suffix)]] <- ni[within_range(all[ii,],all[ni,])]
+  }
+  publications <- sort(unique(all$publication));P <- length(publications)
+  pub_i <- match(all$publication,publications)
+  # Within any group, each publication receives equal mass and its datasets
+  # and observations equally divide that mass. Invalid ratio rows are removed
+  # *after* weighting, preserving retained relative mass as in Script 08.
+  weights <- lapply(groups,function(ii){
+    p <- all$publication[ii];d <- all$dataset[ii]
+    key <- paste(p,d,sep='|');n <- ave(seq_along(ii),key,FUN=length)
+    k <- ave(d,p,FUN=function(x) length(unique(x)))
+    1/(n*k)
+  })
+  for(g in unique(cases$label)) {
+    ii <- groups[[g]]; stopifnot(max(abs(weights[[g]]/length(unique(all$publication[ii]))-all$archived_weight[ii]))<1e-10)
+  }
+  # Invert the *saved* alignment transform (identical to Script 08).
+  pi <- match(all$ref_dataset,lut$dataset_id);stopifnot(!anyNA(pi));p <- lut[pi,]
+  inv <- function(z,p) {
+    j <- which(p$full_range_range_preservation_applied)
+    if(length(j)) { peak<-p$full_range_range_preservation_peak_y[j];s<-p$full_range_range_preservation_scale[j];z[j]<-ifelse(z[j]<=peak,peak-(peak-z[j])/s,z[j]) }
+    j <- which(p$non_full_range_amplitude_guardrail_applied)
+    if(length(j)) { m<-p$non_full_range_amplitude_guardrail_midpoint[j];s<-p$non_full_range_amplitude_guardrail_scale[j];z[j]<-m+(z[j]-m)/s }
+    p$normalization_source_min_y+(z-p$alignment_target_min_y)*p$normalization_source_y_range/(p$alignment_target_max_y-p$alignment_target_min_y)
+  }
+  ratio <- function(pred) {
+    ref <- inv(pred,p);ok <- is.finite(ref)&ref>0;v <- rep(NA_real_,length(ref));v[ok]<-100*(all$raw[ok]/ref[ok]-1);v
+  }
+  # Build exact interpolated GAM design, including the source random intercepts
+  # and slopes. Match the population-curve interpolation used in Script 08.
+  fits <- lapply(sort(unique(all$species)),function(sp){
+    ii <- which(all$species==sp);fit<-mf$species_gam_fits[[sp]]
+    info<-mf$species_model_info[as.character(mf$species_model_info$species_short)==sp,]
+    stopifnot(nrow(info)==1L);model<-fit$model;lx<-log(all$model_age[ii]);ds<-factor(as.character(all$ref_dataset[ii]),levels=levels(model$dataset_id))
+    pub<-factor(all$publication[ii],levels=levels(model$publication_id));stopifnot(!anyNA(ds),!anyNA(pub))
+    grid<-sort(pd$trajectories$x[as.character(pd$trajectories$species_short)==sp]);stopifnot(!anyDuplicated(grid),all(lx>=min(grid)-1e-10),all(lx<=max(grid)+1e-10))
+    k<-pmax(1L,pmin(length(grid)-1L,findInterval(lx,grid)));w<-(lx-grid[k])/(grid[k+1L]-grid[k]);
+    mk<-function(x) predict(fit,newdata=data.frame(dataset_id=ds,publication_id=pub,log_x=x,log_x_c=x-info$log_x_center),type='lpmatrix')
+    X<-mk(grid[k])*(1-w)+mk(grid[k+1L])*w;beta<-coef(fit)
+    # Conditional GAM coefficient covariance for dispersion comparisons.
+    V<-vcov(fit,unconditional=FALSE);ev<-eigen((V+t(V))/2,symmetric=TRUE)
+    stopifnot(min(ev$values)>-1e-7*max(ev$values));L<-sweep(ev$vectors,2,sqrt(pmax(ev$values,0)),`*`)
+    list(ii=ii,X=X,beta=beta,L=L,point=as.numeric(X%*%beta))
+  })
+  point_pred<-numeric(nrow(all));for(f in fits)point_pred[f$ii]<-f$point
+  v0<-ratio(point_pred);j<-seq_len(nrow(cases));ok<-is.finite(cases$archived_ratio)
+  stopifnot(identical(is.finite(v0[j]),ok),max(abs(v0[j][ok]-cases$archived_ratio[ok]))<1e-6)
+  wm<-function(x,w){ok<-is.finite(x)&is.finite(w)&w>0;x<-x[ok];w<-w[ok];if(!length(x))return(NA_real_);o<-order(x);x<-x[o];cw<-cumsum(w[o]/sum(w));k<-which(cw>=.5-1e-12)[1L];if(k<length(x)&&abs(cw[k]-.5)<=1e-12)mean(x[c(k,k+1L)])else x[k]}
+  esd<-function(x,w)1.4826*wm(abs(x-wm(x,w)),w)
+  point<-vapply(names(groups),function(g)esd(v0[groups[[g]]],weights[[g]]),numeric(1))
+  expect<-c('human ASD'=23.7,'human SZ'=28.3,'rodent ASD'=33.1,'rodent SZ'=21.5,'rodent shared-risk'=23.9,'human normative'=19.1,'rodent normative'=20.0)
+  stopifnot(all(round(point[names(expect)],1)==expect));print(point)
+  # Shared publication resampling from the full union: each draw preserves
+  # correlation between normative and disease observations from the same paper.
+  # Group sample sizes vary; groups with no sampled publications yield NA.
+  set.seed(seed)
+  conditional<-joint<-matrix(NA_real_,B,length(groups),dimnames=list(NULL,names(groups)))
+  for(start in seq(1L,B,by=batch)) {
+    idx<-start:min(B,start+batch-1L);b<-length(idx)
+    counts<-rmultinom(b,P,rep(1/P,P));pr<-matrix(NA_real_,nrow(all),b)
+    for(f in fits) {
+      db<-f$L%*%matrix(rnorm(length(f$beta)*b),length(f$beta),b)
+      pr[f$ii,]<-f$point+f$X%*%db
+    }
+    for(jj in seq_len(b)) {
+      v<-ratio(pr[,jj]);m<-counts[pub_i,jj]
+      for(g in names(groups)) {
+        ii<-groups[[g]];w<-weights[[g]]*m[ii]
+        conditional[idx[jj],g]<-esd(v0[ii],w)
+        joint[idx[jj],g]<-esd(v[ii],w)
+      }
+    }
+    if(start%%(batch*10L)==1L)message('Completed replicate ',max(idx),' of ',B)
+  }
+  pairs<-rbind(c('rodent SZ','human SZ'),c('rodent ASD','human ASD'),c('rodent SZ','rodent normative'),c('rodent ASD','rodent normative'),c('rodent shared-risk','rodent normative'),c('human ASD','human normative'),c('human SZ','human normative'))
+  for(g in unique(cases$label))pairs<-rbind(pairs,c(g,paste(sub(' .*','',g),'normative for',sub('^[^ ]+ ','',g))))
+  summary <- function(draw, method) {
+    do.call(rbind,lapply(seq_len(nrow(pairs)),function(i) {
+      a <- pairs[i,1]; b <- pairs[i,2]
+      v <- draw[,a]-draw[,b]
+      v <- v[is.finite(v)]
+      stopifnot(length(v)>0)
+      q <- quantile(v,c(.025,.975),names=FALSE)
+      p <- min(1,2*min(mean(v<=0),mean(v>=0)))
+      data.frame(group=a,reference=b,esd_group=point[a],esd_reference=point[b],
+                 difference=point[a]-point[b],ci95_lower=q[1],ci95_upper=q[2],
+                 p_two_sided=p,finite_draws=length(v),analysis=method,
+                 interpretation=if(any(c(a,b)=="human ASD"))
+                   "exploratory: 2 human ASD publications" else
+                   "exploratory, not an equivalence test",row.names=NULL)
+    }))
+  }
+  out<-rbind(summary(conditional,'conditional on saved GAM'),summary(joint,'publication bootstrap + shared GAM coefficient simulation'))
+  write.csv(out,file.path(ddir,'esd_exploratory_comparisons.csv'),row.names=FALSE);print(out)
+  # Table S27c: only the four comparisons reported in the manuscript.
+  reported_keys <- c("rodent ASD|human ASD","rodent ASD|rodent normative for ASD",
+                     "rodent SZ|human SZ","rodent SZ|rodent normative for SZ")
+  joint_out <- out[out$analysis=="publication bootstrap + shared GAM coefficient simulation",]
+  idx <- match(reported_keys,paste(joint_out$group,joint_out$reference,sep="|"))
+  stopifnot(!anyNA(idx),length(idx)==4L,
+            round(point["rodent normative for ASD"],1)==18.2,
+            round(point["rodent normative for SZ"],1)==18.7)
+  reported <- joint_out[idx,c("group","reference","esd_group","esd_reference",
+                               "difference","ci95_lower","ci95_upper","p_two_sided","finite_draws")]
+  names(reported)[names(reported)=="ci95_lower"] <- "ui95_lower"
+  names(reported)[names(reported)=="ci95_upper"] <- "ui95_upper"
+  write.csv(reported,file.path(ddir,"rodent_table_S27c_dispersion.csv"),row.names=FALSE)
+  print(reported,row.names=FALSE)
+  invisible(list(point=point,conditional=conditional,joint=joint,contrasts=out,reported=reported))
+}
+
+rodent_dispersion_results <- run_dispersion_comparisons(project_root=project_root)
+```

@@ -1,0 +1,2374 @@
+---
+title: "Data reconstruction and database aggregation"
+author: "Esra Sefik"
+date: "2026-12-30"
+output: html_document
+---
+
+## Purpose
+
+Reconstruct case-level density values from source observations and summary statistics, harmonize developmental ages, and rebuild the aggregated analysis tables. Additional aggregation tables are generated to facilitate secondary analyses beyond those presented in the manuscript.
+
+## Required inputs
+
+- A curated relational database dump restored into a **disposable local** MySQL/MariaDB instance using the schema `synapse`.
+- Optional reference files: `Data/source/data_aggr8.csv` and `Data/source/group_lookup.csv` (used only to compare reconstructed exports).
+
+## Generated outputs
+
+- Reconstructed case-level values: `data_css1`, `data_css1_indiv`, and `data_css1_indiv_model`.
+- Aggregated database tables `data_aggr1`–`data_aggr8`: species/group (1), brain region (2), cortical layer (3), cell type (4), synapse shape (5), synapse location (6), spine location (7), and comprehensive dataset-level analysis metadata (8).
+- Independent CSV exports in `Data/derived/database_reconstruction/exports/`: `data_aggr8.csv` and `group_lookup.csv`.
+
+## Running this script
+
+**Optional; skip this script when using the published frozen CSV files.** The reconstruction contains destructive SQL operations. Never run against a production, shared, or remotely forwarded database. Supply local credentials through the environment variables described in Section 1; do not commit secrets. Reconstructed exports never overwrite the frozen reference files.
+
+## 1. Database connection and raw-data preparation
+
+```{r}
+# Install required packages (run manually if missing) -------------------------
+# Do not automatically install or update packages when running this document.
+# install.packages(c(
+#   "here",
+#   "knitr",
+#   "rmarkdown",
+#   "DBI",
+#   "dplyr",
+#   "ggplot2",
+#   "ggpubr",
+#   "RMariaDB"
+# ))
+
+# Load required libraries -----------------------------------------------------
+library(DBI)
+library(RMariaDB)
+library(dplyr)
+library(ggplot2)
+library(ggpubr)
+
+sessionInfo()
+```
+
+```{r}
+# Project configuration -------------------------------------------------------
+
+# All input and output paths are relative to the project root.
+here::i_am("Code/01_data_reconstruction_and_database_aggregation.Rmd")
+
+project_root <- here::here()
+
+knitr::opts_knit$set(root.dir = project_root)
+```
+
+```{r}
+# Select execution mode
+
+batch <- "batch.true"
+#batch <- "batch.false" # optional single-dataset testing mode
+```
+
+```{r}
+# Local reconstruction only. The original SQL uses the schema name synapse. For safety the host and schema cannot be overridden. Do not use a port forwarded to any production or remote server.
+#
+# In a personal R session, after restoring a disposable local copy, set
+# SYNAPSE_LOCAL_DB_USER, SYNAPSE_LOCAL_DB_PASSWORD, and optionally
+# SYNAPSE_LOCAL_DB_PORT (default 3306) in your local environment.
+# Set SYNAPSE_LOCAL_REBUILD_CONFIRM=YES_DISPOSABLE_LOCAL_COPY only after verifying the local instance contains no irreplaceable data.
+#
+# Never commit or share the local secrets or .Renviron file.
+
+if (!identical(Sys.getenv("SYNAPSE_LOCAL_REBUILD_CONFIRM"),
+               "YES_DISPOSABLE_LOCAL_COPY")) {
+  stop("Optional reconstruction is disabled by default. ",
+       "Start at script 02 if using the released frozen data. ",
+       "For a rebuild, first restore a disposable local synapse database ",
+       "and explicitly confirm that it is safe to replace its derived tables.")
+}
+
+local_db_user <- Sys.getenv("SYNAPSE_LOCAL_DB_USER")
+local_db_password <- Sys.getenv("SYNAPSE_LOCAL_DB_PASSWORD")
+local_db_port <- suppressWarnings(as.integer(
+  Sys.getenv("SYNAPSE_LOCAL_DB_PORT", unset = "3306")))
+
+stopifnot(nzchar(local_db_user), nzchar(local_db_password),
+          length(local_db_port) == 1L, !is.na(local_db_port),
+          local_db_port >= 1L, local_db_port <= 65535L)
+
+con <- DBI::dbConnect(
+  drv = RMariaDB::MariaDB(),
+  username = local_db_user,
+  password = local_db_password,
+  host = "127.0.0.1",
+  port = local_db_port,
+  dbname = "synapse")
+
+# Do not keep the password in an ordinary R object.
+rm(local_db_password)
+stopifnot(DBI::dbIsValid(con))
+selected_db <- DBI::dbGetQuery(con, "SELECT DATABASE() AS database_name")
+stopifnot(nrow(selected_db) == 1L,
+          identical(as.character(selected_db$database_name), "synapse"))
+
+reconstruction_dir <- file.path(
+  project_root, "Data", "derived", "database_reconstruction")
+reconstruction_export_dir <- file.path(reconstruction_dir, "exports")
+
+# Protect prior reconstruction outputs. The published source inputs are in a different directory and are only ever read here.
+if (dir.exists(reconstruction_dir) &&
+    length(list.files(reconstruction_dir, all.files = TRUE, no.. = TRUE)) > 0L) {
+  DBI::dbDisconnect(con)
+  stop("Reconstruction output directory is not empty: ", reconstruction_dir,
+       "\nPreserve existing outputs before starting another reconstruction.")
+}
+dir.create(reconstruction_export_dir, recursive = TRUE, showWarnings = FALSE)
+stopifnot(dir.exists(reconstruction_export_dir))
+```
+
+```{r}
+#### List all tables stored in MySQL
+
+dbListTables(con)
+
+#### Get all ids from the "study" table
+study_id <- dbGetQuery(con, "SELECT study.id FROM study")
+print(study_id)
+```
+
+```{r}
+#### Query the database to retrieve all relevant rows from the "data" table, convert specific columns to appropriate data types and generate a new table called "dataset1" for downstream analysis.
+
+if (batch == "batch.false") {
+dataset1 <- dbGetQuery(con, "SELECT * FROM data WHERE dataset_id = 3")
+study <- dbGetQuery(con, "SELECT study.first_author, study.year_of_publication, dataset.id, dataset.dataset_name, dataset.figtable FROM study INNER JOIN 
+                 dataset ON study.id = dataset.study_id WHERE dataset.id = 3")
+print(study)
+nrow(dataset1)
+View(dataset1)
+}
+
+if (batch == "batch.true") {
+  dataset1 <- dbGetQuery(con, "SELECT * FROM data")
+  print (nrow(dataset1))
+}
+
+#### Run a few cleaning steps on "dataset1"
+{
+print(unique(dataset1$case_n))
+print(unique(dataset1$case_nr))
+
+dataset1$conceptional_age_in_days <- as.numeric(dataset1$conceptional_age_in_days)
+dataset1$outcome_value_stand <- as.numeric(dataset1$outcome_value_stand)
+dataset1$spread_value_stand <- as.numeric(dataset1$spread_value_stand)
+dataset1$spread_value_orig <- as.numeric(dataset1$spread_value_orig)
+dataset1$case_n <- as.numeric(dataset1$case_n)
+dataset1$case_nr <- as.character(dataset1$case_nr)
+}
+```
+
+```{r}
+#### Remove select columns that will not be used, write the resulting data frame into a new "dataset1_aggr" table, and check for NAs.
+
+dataset1_aggr <- dataset1 %>% select(-id, -uno)
+
+#Check if there are any na values in "outcome_value_orig", "outcome_value_stand", "spread_value_orig", "spread_value_stand"
+any_na_outcome_value_orig <- any(is.na(dataset1_aggr$outcome_value_orig))
+print(any_na_outcome_value_orig)
+#SHOULD RETURN FALSE
+
+any_na_outcome_value_stand <- any(is.na(dataset1_aggr$outcome_value_stand))
+print(any_na_outcome_value_stand)
+#SHOULD RETURN FALSE
+
+any_na_spread_value_orig <- any(is.na(dataset1_aggr$spread_value_orig))
+print(any_na_spread_value_orig)
+#SHOULD RETURN TRUE - blank values automatically become NANs, since these rows have no spread value entered due to case_n = 1
+
+any_na_spread_value_stand <- any(is.na(dataset1_aggr$spread_value_stand))
+print(any_na_spread_value_stand)
+#SHOULD RETURN FALSE
+
+#Replace NAs in "spread_value_orig" with 0s
+dataset1_aggr$spread_value_orig[is.na(dataset1_aggr$spread_value_orig)] <- 0
+
+#Check if there are any remaining na values in "spread_value_orig"
+any_na_spread_value_orig <- any(is.na(dataset1_aggr$spread_value_orig))
+print(any_na_spread_value_orig)
+#SHOULD RETURN FALSE
+```
+
+```{r}
+#### Write the "dataset1_aggr" table as a new "data_css1" table to MySQL
+
+if (batch == "batch.true"){
+
+#Reorder columns
+dataset1_aggr <- dataset1_aggr[c("dataset_id", "case_nr", "case_n", "conceptional_age_in_days", "outcome_value_orig", "outcome_value_stand", "spread_value_orig", "spread_value_stand")]
+
+#Create new column with all relevant data merged into a single string
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$dataset_id, ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            dataset1_aggr$case_n, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ",",
+                                            dataset1_aggr$spread_value_orig, ",",
+                                            dataset1_aggr$spread_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+query <- paste("INSERT INTO data_css1 (dataset_id, case_nr, case_n, conceptional_age_in_days, outcome_value_orig, outcome_value_stand, spread_value_orig, spread_value_stand) VALUES", Values2 )
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+dbExecute(con, "DELETE synapse.data_css1.* FROM data_css1 WHERE data_css1.id > 0")
+#Set auto-increment to 1
+dbExecute(con, "ALTER TABLE `synapse`.`data_css1` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+}
+```
+
+## 2. Reconstruct case-level values from summary statistics and save as "data_css1_indiv".
+```{r}
+# Prepare data for deterministic case-level reconstruction
+
+batch <- "batch.true"
+# batch <- "batch.false" # optional single-dataset testing mode
+
+if (batch == "batch.false") {
+dataset1 <- dbGetQuery(con, "SELECT dataset.id, data_css1.*, stats.*
+                       FROM dataset INNER JOIN data_css1 ON dataset.id = data_css1.dataset_id
+                       INNER JOIN stats ON dataset.id = stats.dataset_id
+                       WHERE dataset.id = 67")
+View(dataset1)
+}
+
+if (batch == "batch.true") {
+  dataset1 <- dbGetQuery(con, "SELECT dataset.id, data_css1.*, stats.*
+                         FROM dataset INNER JOIN data_css1 ON dataset.id = data_css1.dataset_id
+                         INNER JOIN stats ON dataset.id = stats.dataset_id")
+  # View(dataset1)
+  ncol(dataset1)
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+#Recode dataset1
+{
+  dataset1$conceptional_age_in_days <- as.numeric(dataset1$conceptional_age_in_days)
+  dataset1$outcome_value_stand <- as.numeric(dataset1$outcome_value_stand)
+  dataset1$outcome_value_orig <- as.numeric(dataset1$outcome_value_orig)
+  dataset1$spread_value_stand <- as.numeric(dataset1$spread_value_stand)
+  dataset1$case_n <- as.numeric(dataset1$case_n)
+  dataset1$case_nr <- as.numeric(dataset1$case_nr)
+  dataset1$outcome_measure_transform <- as.numeric(dataset1$outcome_measure_transform)
+}
+
+#Set all spread_measures to SD (some studies report SE)
+dataset1$spread_value_stand_sd <- as.numeric(0)
+dataset1$spread_measure_stand_sd <- as.character(NA)
+for (i in 1:nrow(dataset1)) {
+  print(i)
+  print(dataset1$spread_measure_stand[i])
+  if (dataset1$spread_measure_stand[i] == "standard error") {
+    # from SE to SD
+    print('a')
+    dataset1$spread_value_stand_sd[i] <- dataset1$spread_value_stand[i] * sqrt(dataset1$case_n[i])
+    dataset1$spread_measure_stand_sd[i] <- "standard deviation"
+    print(dataset1$spread_value_stand[i])
+    print(dataset1$spread_value_stand_sd[i])
+  }
+  if (dataset1$spread_measure_stand[i] == "standard deviation") {
+    # from SE to SD
+    print('b')
+    dataset1$spread_value_stand_sd[i] <- dataset1$spread_value_stand[i]
+    dataset1$spread_measure_stand_sd[i] <- "standard deviation"
+    print(dataset1$spread_value_stand[i])
+    print(dataset1$spread_value_stand_sd[i])
+  }
+}
+```
+
+```{r}
+# Pre-expansion checks for deterministic case-level reconstruction
+
+# Check the number of extracted observations before expansion
+dim(dataset1)
+
+# Calculate the expected number of case-level values after expansion
+total_sum <- sum(dataset1$case_n, na.rm = TRUE)
+print(total_sum)
+
+# Check for missing or invalid sample sizes
+invalid_n_check <- dataset1[
+  is.na(dataset1$case_n) | dataset1$case_n <= 0,
+]
+
+nrow(invalid_n_check) # Expected: 0
+invalid_n_check
+
+# Identify extracted values retained without case-level expansion
+case_n1_check <- dataset1[dataset1$case_n == 1, ]
+
+nrow(case_n1_check)
+
+# Check for nonzero or missing spread values among single observations
+case_n1_nonzero_or_missing_spread <- case_n1_check[
+  case_n1_check$spread_value_orig != 0 |
+    case_n1_check$spread_value_stand != 0 |
+    is.na(case_n1_check$spread_value_orig) |
+    is.na(case_n1_check$spread_value_stand),
+]
+
+nrow(case_n1_nonzero_or_missing_spread) # Expected: 0
+case_n1_nonzero_or_missing_spread
+
+# Identify rows representing group-level summary statistics
+case_n_gt1_check <- dataset1[dataset1$case_n > 1, ]
+
+nrow(case_n_gt1_check)
+
+# Identify group-level summaries with zero spread values
+case_n_gt1_zero_spread_rows <- case_n_gt1_check[
+  case_n_gt1_check$spread_value_orig == 0 |
+    case_n_gt1_check$spread_value_stand == 0,
+]
+
+nrow(case_n_gt1_zero_spread_rows)
+case_n_gt1_zero_spread_rows
+
+# Check for missing spread values
+sum(is.na(case_n_gt1_check$spread_value_orig))
+sum(is.na(case_n_gt1_check$spread_value_stand))
+
+# Check for negative spread values
+sum(case_n_gt1_check$spread_value_orig < 0, na.rm = TRUE)
+sum(case_n_gt1_check$spread_value_stand < 0, na.rm = TRUE)
+```
+
+```{r}
+### Create derived case-level values from summary-level data
+### This replaces random truncated-normal simulation. Instead of randomly drawing values, this creates fixed, reproducible values that preserve the reported mean, SD, and n whenever possible.
+
+make_case_level_values <- function(mean_value, sd_value, n_value) {
+
+  n_value <- as.integer(n_value)
+
+  # If n is missing or invalid, return no values
+  if (is.na(n_value) || n_value <= 0) {
+    return(numeric(0))
+  }
+
+  # If SD is missing, zero, or n = 1, repeat the mean. This preserves zero-spread rows and single-observation rows as reported.
+  if (is.na(sd_value) || sd_value == 0 || n_value == 1) {
+    return(rep(mean_value, n_value))
+  }
+
+  # Create fixed, evenly spaced positions across a normal distribution
+  z <- qnorm((seq_len(n_value) - 0.5) / n_value)
+
+  # Rescale quantiles to have sample mean = 0 and sample SD = 1
+  z <- as.numeric(scale(z))
+
+  # Transform to the reported mean and SD
+  x <- mean_value + sd_value * z
+
+  return(x)
+}
+
+index <- 0
+dataset2 <- dataset1[0, ]
+
+# Store each negative reconstructed value generated before applying the fallback. One row in this table = one negative reconstructed value, not one dataset1 row.
+negative_pseudo_check <- data.frame()
+
+# Store rows with missing/invalid sample size
+invalid_n_check <- data.frame()
+
+for (i in seq_len(nrow(dataset1))) {
+
+  n_i <- as.integer(dataset1$case_n[i])
+
+  # Skip rows with invalid n, but save them for inspection
+  if (is.na(n_i) || n_i <= 0) {
+
+    invalid_n_check <- rbind(
+      invalid_n_check,
+      data.frame(
+        dataset_id = dataset1$dataset_id[i],
+        case_nr = dataset1$case_nr[i],
+        case_n = dataset1$case_n[i],
+        outcome_value_stand = dataset1$outcome_value_stand[i],
+        spread_value_stand_sd = dataset1$spread_value_stand_sd[i]
+      )
+    )
+
+    next
+  }
+
+  case_level_values <- make_case_level_values(
+    mean_value = dataset1$outcome_value_stand[i],
+    sd_value = dataset1$spread_value_stand_sd[i],
+    n_value = n_i
+  )
+
+  # If reconstructed values go below zero, store each negative value before fallback. Do NOT force negatives to zero because that would introduce artificial zero-density values and distort the reconstructed distribution.
+  if (any(case_level_values < 0, na.rm = TRUE)) {
+
+    negative_indices <- which(case_level_values < 0)
+
+    negative_pseudo_check <- rbind(
+      negative_pseudo_check,
+      data.frame(
+        original_row = i,
+        dataset_id = dataset1$dataset_id[i],
+        case_nr = dataset1$case_nr[i],
+        case_n = dataset1$case_n[i],
+        mean_value = dataset1$outcome_value_stand[i],
+        sd_value = dataset1$spread_value_stand_sd[i],
+        reconstructed_position = negative_indices,
+        negative_reconstructed_value = case_level_values[negative_indices],
+        min_reconstructed_value = min(case_level_values, na.rm = TRUE),
+        n_negative_for_row = length(negative_indices)
+      )
+    )
+
+    # Conservative fallback:
+    # if any value from this summary measure is negative, do not use the quantile-based reconstruction for this row. Repeat the reported mean instead.
+    case_level_values <- rep(dataset1$outcome_value_stand[i], n_i)
+  }
+
+  for (j in seq_len(n_i)) {
+
+    index <- index + 1
+    print(index)
+
+    dataset2[index, ] <- dataset1[i, ]
+
+    # Set number of cases to 1 after expansion
+    dataset2$case_n[index] <- 1
+
+    # Create derived case-level ID
+    dataset2$case_nr1[index] <- as.character(paste0(dataset2$case_nr[index], "-", j))
+
+    # Spread is no longer applicable at the derived case-level
+    dataset2$spread_measure_orig[index] <- as.character("not applicable")
+    dataset2$spread_measure_stand[index] <- as.character("not applicable")
+    dataset2$spread_value_orig[index] <- as.numeric(NA)
+    dataset2$spread_value_stand[index] <- as.numeric(NA)
+    dataset2$spread_value_stand_sd[index] <- as.numeric(NA)
+
+    # Assign derived case-level value
+    dataset2$outcome_value_stand[index] <- as.numeric(case_level_values[j])
+
+    # Back-transform to original units
+    dataset2$outcome_value_orig[index] <- as.numeric(
+      dataset2$outcome_value_stand[index] / dataset2$outcome_measure_transform[index]
+    )
+  }
+}
+
+### QC checks:
+
+# Expected number of rows after expansion
+total_sum <- sum(dataset1$case_n, na.rm = TRUE)
+total_sum
+
+# Check negative reconstructed values generated before fallback. One row in negative_pseudo_check corresponds to one negative reconstructed value.
+negative_pseudo_check
+
+# Number of individual negative reconstructed values generated before fallback
+n_negative_values <- nrow(negative_pseudo_check)
+n_negative_values
+
+# Number of original dataset1 rows / summary measures that generated at least one negative value
+n_negative_summary_rows <- length(unique(negative_pseudo_check$original_row))
+n_negative_summary_rows
+
+# Percentage of final expanded observations that would have been negative
+n_negative_values / total_sum * 100 #
+
+# Percentage of dataset1 rows that triggered the negative-value safeguard
+n_negative_summary_rows / nrow(dataset1) * 100
+
+# Percentage of summary-measure rows with case_n > 1 that triggered the safeguard
+case_n_gt1_check <- dataset1[dataset1$case_n > 1, ]
+n_negative_summary_rows / nrow(case_n_gt1_check) * 100
+
+# Check rows with invalid/missing sample size
+invalid_n_check
+
+# Check for duplicate column names
+names(dataset2)[duplicated(names(dataset2))]
+
+# Check for any remaining NAs in outcome values using base R, so duplicate column names do not break dplyr.
+na_check <- data.frame(
+  na_in_outcome_value_orig = sum(is.na(dataset2$outcome_value_orig)),
+  na_in_outcome_value_stand = sum(is.na(dataset2$outcome_value_stand))
+)
+
+print(na_check)
+
+# Inspect rows with remaining NAs, if any
+na_rows <- dataset2[
+  is.na(dataset2$outcome_value_orig) | is.na(dataset2$outcome_value_stand),
+  c("dataset_id",
+    "case_nr",
+    "case_n",
+    "outcome_value_orig",
+    "outcome_value_stand",
+    "spread_value_orig",
+    "spread_value_stand",
+    "spread_value_stand_sd")
+]
+
+na_rows
+
+# Final row-count check
+nrow(dataset2) # Should equal total_sum
+
+# NOTE ON SUMMARY-LEVEL DATA EXPANSION:
+#
+# A subset of studies report group-level summary measures rather than case-level observations. To retain the reported sample size and variability structure in downstream analyses, these rows are expanded into derived case-level values.
+#
+# An alternative approach could be to generate values by randomly sampling from a truncated normal distribution with lower bound = 0. However, random simulation is seed-dependent and can generate different expanded datasets from the same reported summary statistics. It can also produce artificial extreme values, especially when the reported SD is large relative to the mean.
+#
+# The updated approach uses a reproducible quantile-based expansion instead of random simulation. For each reported mean, SD, and sample size n, fixed values are generated at evenly spaced normal quantiles. These quantiles are rescaled to have sample mean 0 and sample SD 1, then transformed to the reported mean and SD. This preserves the reported mean, SD, and n whenever possible, without introducing random sampling noise.
+#
+# Rows with SD = 0, missing SD, or n = 1 are not expanded using quantiles; the reported mean is repeated. This preserves true zero-spread cases and avoids introducing artificial variability where none was reported.
+#
+# If the quantile-based expansion produces negative values, which are biologically impossible for density measurements, the negative reconstructed values are stored in negative_pseudo_check before fallback. Negative values are not forced to zero, because zero-truncation would introduce artificial zero-density values and distort the reconstructed distribution. Instead, the quantile-based expansion for that summary measure is not used, and the reported mean is repeated n times.
+#
+# In the current run:
+#   - nrow(negative_pseudo_check) gives the number of negative reconstructed
+#     values generated before fallback.
+#   - length(unique(negative_pseudo_check$original_row)) gives the number of
+#     original summary-measure rows that generated at least one negative value.
+#
+# QC checks after expansion:
+#   1. negative_pseudo_check stores each negative reconstructed value generated
+#      before fallback.
+#   2. invalid_n_check identifies rows with missing or invalid sample size.
+#   3. na_check confirms that outcome_value_orig and outcome_value_stand contain no NAs.
+#   4. nrow(dataset2) should equal sum(dataset1$case_n, na.rm = TRUE).
+#
+# Important interpretation: Case-level values include directly extracted measurements, reported summary values retained without expansion, and derived values reconstructed from reported summary statistics. Reconstructed values are not directly observed individual measurements and should be interpreted accordingly.
+```
+
+```{r}
+# Generate exploratory plots for datasets with negative reconstructed values
+
+# Output folder for saved plots
+out_dir <- file.path(
+  reconstruction_dir,
+  "case_level_expansion_QC",
+  "inspect_negative_reconstructed_values"
+)
+
+# Create output folder if it does not already exist
+if (!dir.exists(out_dir)) {
+  dir.create(out_dir, recursive = TRUE)
+}
+
+# Make plotting copies with unique column names. This avoids problems caused by duplicate column names from SQL joins. It does not change dataset1 or dataset2.
+dataset1_plot <- dataset1
+dataset2_plot <- dataset2
+
+names(dataset1_plot) <- make.unique(names(dataset1_plot))
+names(dataset2_plot) <- make.unique(names(dataset2_plot))
+
+# Add row index so negative_pseudo_check can be linked back to dataset1
+dataset1_plot$original_row <- seq_len(nrow(dataset1_plot))
+
+# Add contextual plotting variables to negative_pseudo_check
+negative_plot <- negative_pseudo_check
+
+negative_plot$conceptional_age_in_days <- dataset1_plot$conceptional_age_in_days[
+  negative_plot$original_row
+]
+
+negative_plot$outcome_measure_stand <- dataset1_plot$outcome_measure_stand[
+  negative_plot$original_row
+]
+
+# Datasets that generated at least one negative reconstructed value
+flagged_dataset_ids <- unique(negative_plot$dataset_id)
+
+# Function to make one 3-panel QC plot for a selected dataset
+plot_negative_dataset_qc <- function(ds_id) {
+
+  # Select dataset_id to plot
+  dataset1_test <- dataset1_plot[dataset1_plot$dataset_id == ds_id, ]
+  dataset2_test <- dataset2_plot[dataset2_plot$dataset_id == ds_id, ]
+  negative_test <- negative_plot[negative_plot$dataset_id == ds_id, ]
+
+  # Mark the summary rows that generated negative reconstructed values
+  dataset1_test$flagged_summary_row <- dataset1_test$original_row %in%
+    unique(negative_test$original_row)
+
+  # Set y-axis limits so negative reconstructed values are visible
+  y_min <- min(
+    0,
+    dataset1_test$outcome_value_stand - dataset1_test$spread_value_stand,
+    dataset1_test$outcome_value_stand - dataset1_test$spread_value_stand_sd,
+    dataset2_test$outcome_value_stand,
+    negative_test$negative_reconstructed_value,
+    na.rm = TRUE
+  )
+
+  y_max <- max(
+    dataset1_test$outcome_value_stand + dataset1_test$spread_value_stand,
+    dataset1_test$outcome_value_stand + dataset1_test$spread_value_stand_sd,
+    dataset2_test$outcome_value_stand,
+    na.rm = TRUE
+  )
+
+  y_pad <- 0.05 * (y_max - y_min)
+
+  # Prevent identical y-axis limits if all values are the same
+  if (y_pad == 0) {
+    y_pad <- 1
+  }
+
+  y_limits <- c(y_min - y_pad, y_max + y_pad)
+
+  y_axis_label <- dataset1_test$outcome_measure_stand[1]
+
+  # Plot A: original extracted data with reported spread
+  origplot <- ggplot(
+    data = dataset1_test,
+    aes(x = conceptional_age_in_days, y = outcome_value_stand)
+  ) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_point() +
+    geom_errorbar(
+      aes(
+        ymin = outcome_value_stand - spread_value_stand,
+        ymax = outcome_value_stand + spread_value_stand
+      ),
+      width = 2
+    ) +
+    geom_point(
+      data = dataset1_test[dataset1_test$flagged_summary_row, ],
+      aes(x = conceptional_age_in_days, y = outcome_value_stand),
+      shape = 21,
+      size = 3.5,
+      stroke = 1.2
+    ) +
+    theme_classic() +
+    scale_y_continuous(name = y_axis_label, limits = y_limits) +
+    labs(
+      title = "Original extracted values",
+      subtitle = "Open circles = rows that generated negative reconstructed values",
+      x = "Conceptional age in days"
+    )
+
+  # Plot B: original extracted data after SE-to-SD conversion
+  sdplot <- ggplot(
+    data = dataset1_test,
+    aes(x = conceptional_age_in_days, y = outcome_value_stand)
+  ) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_point() +
+    geom_errorbar(
+      aes(
+        ymin = outcome_value_stand - spread_value_stand_sd,
+        ymax = outcome_value_stand + spread_value_stand_sd
+      ),
+      width = 2
+    ) +
+    geom_point(
+      data = dataset1_test[dataset1_test$flagged_summary_row, ],
+      aes(x = conceptional_age_in_days, y = outcome_value_stand),
+      shape = 21,
+      size = 3.5,
+      stroke = 1.2
+    ) +
+    theme_classic() +
+    scale_y_continuous(name = y_axis_label, limits = y_limits) +
+    labs(
+      title = "After SE-to-SD conversion",
+      subtitle = "Open circles = rows that generated negative reconstructed values",
+      x = "Conceptional age in days"
+    )
+
+  # Plot C: expanded case-level values after fallback. X marks show negative reconstructed values generated before fallback.
+  iplot <- ggplot(
+    data = dataset2_test,
+    aes(x = conceptional_age_in_days, y = outcome_value_stand)
+  ) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_point(alpha = 0.6) +
+    geom_point(
+      data = negative_test,
+      aes(x = conceptional_age_in_days, y = negative_reconstructed_value),
+      shape = 4,
+      size = 3.5,
+      stroke = 1.2
+    ) +
+    theme_classic() +
+    scale_y_continuous(name = y_axis_label, limits = y_limits) +
+    labs(
+      title = "Expanded case-level values",
+      subtitle = "X = negative reconstructed values before fallback",
+      x = "Conceptional age in days"
+    )
+
+  # Combine the plots into a single figure
+  figure <- ggarrange(
+    origplot, sdplot, iplot,
+    labels = c("A", "B", "C"),
+    ncol = 3,
+    nrow = 1
+  )
+
+  return(figure)
+}
+
+# Save one 3-panel QC plot per affected dataset
+for (ds in flagged_dataset_ids) {
+
+  figure <- plot_negative_dataset_qc(ds)
+
+  file_name <- paste0(
+    "negative_reconstructed_values_QC_dataset_",
+    ds,
+    ".pdf"
+  )
+
+  ggsave(
+    filename = file.path(out_dir, file_name),
+    plot = figure,
+    width = 15,
+    height = 5
+  )
+}
+
+# Confirm saved files
+list.files(
+  path = out_dir,
+  pattern = "^negative_reconstructed_values_QC_dataset_.*\\.pdf$",
+  full.names = TRUE
+)
+
+```
+
+```{r}
+# Generate exploratory plots for all datasets after case-level expansion
+
+# Output folder for saved plots
+out_dir <- file.path(
+  reconstruction_dir,
+  "case_level_expansion_QC",
+  "all_dataset_QC_plots"
+)
+
+# Create output folder if it does not already exist
+if (!dir.exists(out_dir)) {
+  dir.create(out_dir, recursive = TRUE)
+}
+
+# Make plotting copies with unique column names. This avoids problems caused by duplicate column names from SQL joins. It does not change dataset1 or dataset2.
+dataset1_plot <- dataset1
+dataset2_plot <- dataset2
+
+names(dataset1_plot) <- make.unique(names(dataset1_plot))
+names(dataset2_plot) <- make.unique(names(dataset2_plot))
+
+# List all datasets, regardless of whether they produced negative reconstructed values
+all_dataset_ids <- sort(unique(dataset1_plot$dataset_id))
+
+# Function to make one 3-panel QC plot for a selected dataset
+plot_dataset_qc <- function(ds_id) {
+
+  # Select dataset_id to plot
+  dataset1_test <- dataset1_plot[dataset1_plot$dataset_id == ds_id, ]
+  dataset2_test <- dataset2_plot[dataset2_plot$dataset_id == ds_id, ]
+
+  # Skip empty datasets, just in case
+  if (nrow(dataset1_test) == 0 || nrow(dataset2_test) == 0) {
+    return(NULL)
+  }
+
+  # Set y-axis limits using all relevant values
+  y_min <- min(
+    0,
+    dataset1_test$outcome_value_stand - dataset1_test$spread_value_stand,
+    dataset1_test$outcome_value_stand - dataset1_test$spread_value_stand_sd,
+    dataset2_test$outcome_value_stand,
+    na.rm = TRUE)
+
+  y_max <- max(
+    dataset1_test$outcome_value_stand + dataset1_test$spread_value_stand,
+    dataset1_test$outcome_value_stand + dataset1_test$spread_value_stand_sd,
+    dataset2_test$outcome_value_stand,
+    na.rm = TRUE)
+
+  y_pad <- 0.05 * (y_max - y_min)
+
+  # Prevent identical y-axis limits if all values are the same
+  if (y_pad == 0) {
+    y_pad <- 1
+  }
+
+  y_limits <- c(y_min - y_pad, y_max + y_pad)
+
+  y_axis_label <- dataset1_test$outcome_measure_stand[1]
+
+  # Plot A: original extracted data with reported spread
+  # geom_linerange() is used instead of geom_errorbar() so zero-spread rows do not appear as misleading horizontal error-bar caps.
+  origplot <- ggplot(
+    data = dataset1_test,
+    aes(x = conceptional_age_in_days, y = outcome_value_stand)) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_linerange(
+      aes(
+        ymin = outcome_value_stand - spread_value_stand,
+        ymax = outcome_value_stand + spread_value_stand)) +
+    geom_point() +
+    theme_classic() +
+    scale_y_continuous(name = y_axis_label, limits = y_limits) +
+    labs(
+      title = "Original extracted values",
+      x = "Conceptional age in days")
+
+  # Plot B: original extracted data after SE-to-SD conversion
+  # geom_linerange() is used instead of geom_errorbar() so zero-spread rows appear as points only.
+  sdplot <- ggplot(
+    data = dataset1_test,
+    aes(x = conceptional_age_in_days, y = outcome_value_stand)) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_linerange(
+      aes(
+        ymin = outcome_value_stand - spread_value_stand_sd,
+        ymax = outcome_value_stand + spread_value_stand_sd)) +
+    geom_point() +
+    theme_classic() +
+    scale_y_continuous(name = y_axis_label, limits = y_limits) +
+    labs(
+      title = "After SE-to-SD conversion",
+      x = "Conceptional age in days")
+
+  # Plot C: expanded case-level values
+  iplot <- ggplot(
+    data = dataset2_test,
+    aes(x = conceptional_age_in_days, y = outcome_value_stand)
+  ) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_point(alpha = 0.6) +
+    theme_classic() +
+    scale_y_continuous(name = y_axis_label, limits = y_limits) +
+    labs(
+      title = "Expanded case-level values",
+      x = "Conceptional age in days"
+    )
+
+  # Combine the plots into a single figure
+  figure <- ggarrange(
+    origplot, sdplot, iplot,
+    labels = c("A", "B", "C"),
+    ncol = 3,
+    nrow = 1
+  )
+
+  return(figure)
+}
+
+# Save one 3-panel QC plot per dataset
+for (ds in all_dataset_ids) {
+
+  figure <- plot_dataset_qc(ds)
+
+  if (is.null(figure)) {
+    next
+  }
+
+  file_name <- paste0(
+    "all_dataset_QC_dataset_",
+    ds,
+    ".pdf")
+
+  ggsave(
+    filename = file.path(out_dir, file_name),
+    plot = figure,
+    width = 15,
+    height = 5)}
+
+# Confirm saved files
+saved_files <- list.files(
+  path = out_dir,
+  pattern = "^all_dataset_QC_dataset_.*\\.pdf$",
+  full.names = TRUE)
+
+length(saved_files)
+saved_files
+```
+
+```{r}
+# Write reconstructed case-level values to "data_css1_indiv"
+
+#Prepare "dataset2" for MySQL export
+colnames (dataset2)
+dataset2$id <- NULL
+dataset2$id..2 <- NULL
+dataset2$spread_value_orig <- NULL
+dataset2$spread_value_stand <- NULL
+dataset2$id..11 <- NULL
+dataset2$outcome_measure_orig <- NULL
+dataset2$outcome_measure_stand <- NULL
+dataset2$outcome_measure_transform <- NULL
+dataset2$spread_measure_orig <- NULL
+dataset2$spread_measure_stand <- NULL
+dataset2$spread_measure_transform <- NULL
+dataset2$dataset_id..18 <- NULL
+dataset2$spread_value_stand_sd <- NULL
+dataset2$spread_measure_stand_sd <- NULL
+dataset2$case_nr <- dataset2$case_nr1
+dataset2$case_nr1 <- NULL
+
+# Check if "dataset2" has any NA values
+if (any(is.na(dataset2))) {
+  print("dataset2 contains NA values")
+} else {
+  print("dataset2 does not contain any NA values")
+}
+#SHOULD NOT RETURN ANY NA VALUES
+
+#Write to mySQL database
+if (batch == "batch.true"){
+
+  #Reorder columns
+  dataset2 <- dataset2[c("dataset_id", "case_nr", "case_n", "conceptional_age_in_days", "outcome_value_orig", "outcome_value_stand")]
+
+  colnames (dataset2)
+  nrow(dataset2)
+  # create one mega query
+
+  #Create new column with all the relevant data merged into a single string
+  dataset2$query <- as.character (paste0("(",
+                                         dataset2$dataset_id, ",",
+                                         "'", dataset2$case_nr, "'", ",",
+                                         dataset2$case_n, ",",
+                                         dataset2$conceptional_age_in_days, ",",
+                                         dataset2$outcome_value_orig, ",",
+                                         dataset2$outcome_value_stand, ")"))
+
+  #Merge all queries
+  Values2 <- toString(dataset2$query)
+
+  print("start building query")
+  Values2 <- paste(Values2, collapse = "") # vector to string
+  query <- paste("INSERT INTO data_css1_indiv (dataset_id, case_nr, case_n, conceptional_age_in_days, outcome_value_orig, outcome_value_stand) VALUES", Values2 )
+
+  print("done building query")
+  print("start writing")
+  #Empty data_css1_indiv table completely
+  dbExecute(con, "DELETE synapse.data_css1_indiv.* FROM data_css1_indiv WHERE data_css1_indiv.id > 0")
+  #Set auto-increment to 1
+  dbExecute(con, "ALTER TABLE `synapse`.`data_css1_indiv` AUTO_INCREMENT = 1 ;")
+  #Write to mySQL
+  dbExecute(con, query)
+  print("done writing")
+
+}
+```
+
+## 3. Calculate derived developmental-age variables
+```{r}
+### Generate a duplicate of the "data_css1_indiv" table with a few extra columns for storing additional variables and save to MySQL
+
+dbExecute(con, "DROP TABLE data_css1_indiv_model")
+dbExecute(con, "CREATE TABLE IF NOT EXISTS data_css1_indiv_model LIKE data_css1_indiv")
+dbExecute(con, "INSERT data_css1_indiv_model SELECT * FROM data_css1_indiv;")
+#Add extra columns
+dbExecute(con, "ALTER TABLE `synapse`.`data_css1_indiv_model`
+          ADD COLUMN `conceptional_age_in_years` DOUBLE NULL AFTER `outcome_value_stand`,
+          ADD COLUMN `gestational_age_in_days` DOUBLE NULL AFTER `outcome_value_stand`,
+          ADD COLUMN `gestational_age_in_years` DOUBLE NULL AFTER `outcome_value_stand`,
+          ADD COLUMN `conc_age_devby_gest_period` DOUBLE NULL AFTER `outcome_value_stand`,
+          ADD COLUMN `mean_conceptional_age_in_days` DOUBLE NULL AFTER `outcome_value_stand`,
+          ADD COLUMN `sd_conceptional_age_in_days` DOUBLE NULL AFTER `outcome_value_stand`,
+          ADD COLUMN `n_unique_timepoints` DOUBLE NULL AFTER `outcome_value_stand`;")
+```
+
+```{r}
+### Add several new columns to the "data_css1_indiv_model" table and calculate additional age-related variables.
+
+df <- dbGetQuery(con, "SELECT d.id, d.dataset_id, d.conceptional_age_in_days, sp.life_expectancy_in_days, sp.gestational_period_in_days 
+                 FROM data_css1_indiv_model d
+                 INNER JOIN species sp ON d.dataset_id = sp.dataset_id
+                 WHERE (d.dataset_id > 0)")
+df$data_id <- as.numeric(df$id)
+#Recode existing columns
+df$conceptional_age_in_days <- round(as.numeric(df$conceptional_age_in_days), 2)
+df$gestational_period_in_days <- round(as.numeric(df$gestational_period_in_days), 2)
+#Add new columns
+df$conceptional_age_in_years <- round(as.numeric(df$conceptional_age_in_days/365), 2)
+df$gestational_age_in_days <- round(as.numeric(df$conceptional_age_in_days - df$gestational_period_in_days), 2)
+df$gestational_age_in_years <- round(as.numeric((df$conceptional_age_in_days - (df$gestational_period_in_days)) /365), 2)
+df$conc_age_devby_gest_period <- round(as.numeric(df$conceptional_age_in_days/df$gestational_period_in_days), 2)
+
+# Check if "df" has any NA values
+if (any(is.na(df))) {
+  print("df contains NA values")
+} else {
+  print("df does not contain any NA values")
+}
+#SHOULD RETURN NO NA VALUES
+
+#Split dataset
+df_split <- split(df, df$dataset_id)
+
+#Formulate function
+norm_study <- function(n){
+  n$mean_conceptional_age_in_days <- round(as.numeric(mean(n$conceptional_age_in_days)), 2)
+  n$sd_conceptional_age_in_days <- round(as.numeric(sd(n$conceptional_age_in_days)), 2)
+  n$n_unique_timepoints <- as.numeric(length(unique(n$conceptional_age_in_days)))
+  return(n)
+}
+#Apply function on all splits
+df_list <- lapply(df_split, norm_study)
+#Make new "dataset1" with new columns added
+df <- do.call(rbind, df_list)
+nrow(df)
+
+df2 <- df[c("data_id", "conceptional_age_in_years", "gestational_age_in_days", "gestational_age_in_years", "conc_age_devby_gest_period" , "mean_conceptional_age_in_days", "sd_conceptional_age_in_days", "n_unique_timepoints")]
+nrow(df2)
+
+any(is.na(df2))
+#SHOULD RETURN FALSE
+```
+
+```{r}
+### Create new column with all the relevant data merged into a single string and write the resulting data to MySQL
+
+df2$query <- as.character (paste0("(",
+                                       df2$data_id, ",",
+                                       df2$conceptional_age_in_years, ",",
+                                       df2$gestational_age_in_days, ",",
+                                       df2$gestational_age_in_years, ",",
+                                       df2$conc_age_devby_gest_period, ",",
+                                       df2$mean_conceptional_age_in_days, ",",
+                                       df2$sd_conceptional_age_in_days, ",",
+                                       df2$n_unique_timepoints, ")"))
+
+#Merge all queries
+Values2 <- toString(df2$query)
+{
+  print("start building query")
+  Values2 <- paste(Values2, collapse = "") # vector to string
+  query <- paste("INSERT INTO synapse.data_css1_indiv_model (id, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, mean_conceptional_age_in_days, sd_conceptional_age_in_days, n_unique_timepoints) VALUES", Values2, "ON DUPLICATE KEY UPDATE
+                 conceptional_age_in_years = VALUES(conceptional_age_in_years)
+                    , gestational_age_in_days = VALUES(gestational_age_in_days)
+                    , gestational_age_in_years = VALUES(gestational_age_in_years)
+                    , conc_age_devby_gest_period = VALUES(conc_age_devby_gest_period)
+                    , mean_conceptional_age_in_days = VALUES(mean_conceptional_age_in_days)
+                   , sd_conceptional_age_in_days = VALUES(sd_conceptional_age_in_days)
+                   , n_unique_timepoints = VALUES(n_unique_timepoints);")
+
+  query1 <- gsub(" ", "", query, fixed = TRUE)
+  query2 <- gsub("\n", "", query1, fixed = TRUE)
+  query3 <- gsub("INSERTINTO", "INSERT INTO ", query2)
+  query4 <- gsub("ONDUPLICATEKEYUPDATE", "ON DUPLICATE KEY UPDATE ", query3)
+  print("done building query")
+  print("start writing")
+  dbExecute(con, query4)
+  print("done writing")
+
+}
+```
+
+**Aggregated analysis tables**
+
+## 4. Build data_aggr1: species- and group-level table
+
+The "aggr1" table is used in cross-species comparison of normalized synaptic/spine density trajectories without stratifying for anatomical meta-data. 
+
+```{r}
+### Create "data_aggr1"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr1;")
+
+# Retrieve data from "data_css1_indiv_model"
+{if (exists("dataset1")) rm(dataset1)
+dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                       FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                       INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                       INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                       INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                       INNER JOIN stats ON stats.dataset_id = dataset.id
+                       INNER JOIN species ON species.dataset_id = dataset.id
+                       INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                       WHERE data_css1_indiv_model.dataset_id > 0;")
+
+names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+nrow(dataset1)
+colnames(dataset1)
+}
+
+length(unique(dataset1$dataset_id))
+
+#Recode the data
+{
+dataset1$study_id <- as.factor (dataset1$study_id)
+dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create a new table
+#dbExecute(con, "DROP TABLE data_aggr1")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr1` (
+    `id` INT NOT NULL AUTO_INCREMENT,
+    `study_id` INT NULL,  
+    `study` VARCHAR(45) NULL,
+    `year_of_publication` INT NULL,
+    `species_short` VARCHAR(45) NULL,
+    `case_nr` VARCHAR(45) NULL,
+    `dataset_id` INT NULL,  
+    `microscope_stand` VARCHAR(45) NULL,
+    `staining_stand` VARCHAR(45) NULL,
+    `group_stand` VARCHAR(45) NULL,
+    `gestational_period_in_days` DOUBLE NULL,
+    `life_expectancy_in_days` DOUBLE NULL,
+    `conceptional_age_in_days` DOUBLE NULL,
+    `conceptional_age_in_years` DOUBLE NULL,
+    `gestational_age_in_days` DOUBLE NULL,
+    `gestational_age_in_years` DOUBLE NULL,
+    `conc_age_devby_gest_period` DOUBLE NULL,
+    `n_unique_timepoints` DOUBLE NULL,
+    `outcome_measure_stand` VARCHAR(45) NULL,
+    `outcome_value_orig` DOUBLE NULL,
+    `outcome_value_stand` DOUBLE NULL,
+      PRIMARY KEY (`id`));")
+
+#Count the number of unique study IDs in "dataset1"
+unique_study_ids <- length(unique(dataset1$study_id))
+unique_study_ids
+
+#Count the number of unique values under the "study" column in "dataset1", which combines publication year with first author
+unique_study <- length(unique(dataset1$study))
+unique_study
+
+#Create aggregate (does not average the data since "case_nr" (which takes a unique value for each data row of a given study), is included in the grouping)
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                    mean (., na.rm = T)))
+
+  }
+
+ncol(dataset1_aggr)
+colnames(dataset1_aggr)
+nrow(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                  dataset1_aggr$study_id, ",",
+                                  "'", dataset1_aggr$study, "'", ",",
+                                  dataset1_aggr$year_of_publication, ",",
+                                  "'", dataset1_aggr$species_short, "'", ",",
+                                  "'", dataset1_aggr$case_nr, "'", ",",
+                                  "'", dataset1_aggr$dataset_id, "'", ",",
+                                  "'", dataset1_aggr$microscope_stand, "'", ",",
+                                  "'", dataset1_aggr$staining_stand, "'", ",",
+                                  "'", dataset1_aggr$group_stand, "'", ",",
+                                  dataset1_aggr$gestational_period_in_days, ",",
+                                  dataset1_aggr$life_expectancy_in_days, ",",
+                                  dataset1_aggr$conceptional_age_in_days, ",",
+                                  dataset1_aggr$conceptional_age_in_years, ",",
+                                  dataset1_aggr$gestational_age_in_days, ",",
+                                  dataset1_aggr$gestational_age_in_years, ",",
+                                  dataset1_aggr$conc_age_devby_gest_period, ",",
+                                  dataset1_aggr$n_unique_timepoints, ",",
+                                  "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                  dataset1_aggr$outcome_value_orig, ",",
+                                  dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr1 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr1.* FROM data_aggr1 WHERE data_aggr1.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr1` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 5. Build data_aggr2: brain-region table
+
+The "aggr2" table is used in cross-species comparison of synaptic/spine density trajectories with brain region stratification.
+
+```{r}
+### Create "data_aggr2"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr2;")
+
+#Retrieve data from "data_css1_indiv_model"
+{if (exists("dataset1")) rm(dataset1)
+  dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                         FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                         INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                         INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                         INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                         INNER JOIN stats ON stats.dataset_id = dataset.id
+                         INNER JOIN species ON species.dataset_id = dataset.id
+                         INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                         WHERE data_css1_indiv_model.dataset_id > 0;")
+
+  names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+length(unique(dataset1$dataset_id))
+
+#Recode the data
+{
+  dataset1$study_id <- as.factor (dataset1$study_id)
+  dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+  dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+  dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+  dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+  dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+  dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+  dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+  dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+  dataset1$brainregion_stand <- gsub(" ", "_", as.character (dataset1$brainregion_stand))
+  dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+  dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+  dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+  dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+  dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+  dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+  dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+  dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+  dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+  dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+  dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create a new data_aggr table
+#dbExecute(con, "DROP TABLE data_aggr2")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr2` (
+          `id` INT NOT NULL AUTO_INCREMENT,
+          `study_id` INT NULL,  
+          `study` VARCHAR(45) NULL,
+          `year_of_publication` INT NULL,
+          `species_short` VARCHAR(45) NULL,
+          `case_nr` VARCHAR(45) NULL,
+          `dataset_id` INT NULL,  
+          `microscope_stand` VARCHAR(45) NULL,
+          `staining_stand` VARCHAR(45) NULL,
+          `group_stand` VARCHAR(45) NULL,
+          `brainregion_stand` VARCHAR(45) NULL,
+          `gestational_period_in_days` DOUBLE NULL,
+          `life_expectancy_in_days` DOUBLE NULL,
+          `conceptional_age_in_days` DOUBLE NULL,
+          `conceptional_age_in_years` DOUBLE NULL,
+          `gestational_age_in_days` DOUBLE NULL,
+          `gestational_age_in_years` DOUBLE NULL,
+          `conc_age_devby_gest_period` DOUBLE NULL,
+          `n_unique_timepoints` DOUBLE NULL,
+          `outcome_measure_stand` VARCHAR(45) NULL,
+          `outcome_value_orig` DOUBLE NULL,
+          `outcome_value_stand` DOUBLE NULL,
+          PRIMARY KEY (`id`));")
+
+#Create aggregate (does not average the data since "case_nr" (which takes a unique value for each data row of a given study), is included in the grouping)
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, brainregion_stand, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                                                mean (., na.rm = T)))
+
+}
+
+ncol(dataset1_aggr)
+nrow(dataset1_aggr)
+colnames(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$study_id, ",",
+                                            "'", dataset1_aggr$study, "'", ",",
+                                            dataset1_aggr$year_of_publication, ",",
+                                            "'", dataset1_aggr$species_short, "'", ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            "'", dataset1_aggr$dataset_id, "'", ",",
+                                            "'", dataset1_aggr$microscope_stand, "'", ",",
+                                            "'", dataset1_aggr$staining_stand, "'", ",",
+                                            "'", dataset1_aggr$group_stand, "'", ",",
+                                            "'", dataset1_aggr$brainregion_stand, "'", ",",
+                                            dataset1_aggr$gestational_period_in_days, ",",
+                                            dataset1_aggr$life_expectancy_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_years, ",",
+                                            dataset1_aggr$gestational_age_in_days, ",",
+                                            dataset1_aggr$gestational_age_in_years, ",",
+                                            dataset1_aggr$conc_age_devby_gest_period, ",",
+                                            dataset1_aggr$n_unique_timepoints, ",",
+                                            "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr2 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, brainregion_stand, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, 
+gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints,
+outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr2.* FROM data_aggr2 WHERE data_aggr2.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr2` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 6. Build data_aggr3: cortical-layer table
+
+The "aggr3" table can be used for cross-species comparison of synaptic/spine density trajectories with layer stratification. Note that "aggr3" is not grouped by brain region, to allow for estimation of layer-specific trajectories across the neocortex independent of brain region Further stratification can be performed later on, as needed.
+
+```{r}
+### Create "data_aggr3"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr3;")
+
+#Retrieve data from "data_css1_indiv_model"
+{if (exists("dataset1")) rm(dataset1)
+  dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                         FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                         INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                         INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                         INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                         INNER JOIN stats ON stats.dataset_id = dataset.id
+                         INNER JOIN species ON species.dataset_id = dataset.id
+                         INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                         WHERE data_css1_indiv_model.dataset_id > 0;")
+
+  names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+length(unique(dataset1$dataset_id))
+
+#Recode the data
+{
+  dataset1$study_id <- as.factor (dataset1$study_id)
+  dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+  dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+  dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+  dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+  dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+  dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+  dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+  dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+  dataset1$layer_stand <- gsub(" ", "_", as.character (dataset1$layer_stand))
+  dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+  dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+  dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+  dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+  dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+  dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+  dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+  dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+  dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+  dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+  dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create a new data_aggr table
+#dbExecute(con, "DROP TABLE data_aggr3")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr3` (
+          `id` INT NOT NULL AUTO_INCREMENT,
+          `study_id` INT NULL,  
+          `study` VARCHAR(45) NULL,
+          `year_of_publication` INT NULL,
+          `species_short` VARCHAR(45) NULL,
+          `case_nr` VARCHAR(45) NULL,
+          `dataset_id` INT NULL,  
+          `microscope_stand` VARCHAR(45) NULL,
+          `staining_stand` VARCHAR(45) NULL,
+          `group_stand` VARCHAR(45) NULL,
+          `layer_stand` VARCHAR(45) NULL,
+          `gestational_period_in_days` DOUBLE NULL,
+          `life_expectancy_in_days` DOUBLE NULL,
+          `conceptional_age_in_days` DOUBLE NULL,
+          `conceptional_age_in_years` DOUBLE NULL,
+          `gestational_age_in_days` DOUBLE NULL,
+          `gestational_age_in_years` DOUBLE NULL,
+          `conc_age_devby_gest_period` DOUBLE NULL,
+          `n_unique_timepoints` DOUBLE NULL,
+          `outcome_measure_stand` VARCHAR(45) NULL,
+          `outcome_value_orig` DOUBLE NULL,
+          `outcome_value_stand` DOUBLE NULL,
+          PRIMARY KEY (`id`));")
+
+#Create aggregate (does not average the data since "case_nr" (which takes a unique value for each data row of a given study), is included in the grouping)
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, layer_stand, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                                            mean (., na.rm = T)))
+
+}
+
+ncol(dataset1_aggr)
+nrow(dataset1_aggr)
+colnames(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$study_id, ",",
+                                            "'", dataset1_aggr$study, "'", ",",
+                                            dataset1_aggr$year_of_publication, ",",
+                                            "'", dataset1_aggr$species_short, "'", ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            "'", dataset1_aggr$dataset_id, "'", ",",
+                                            "'", dataset1_aggr$microscope_stand, "'", ",",
+                                            "'", dataset1_aggr$staining_stand, "'", ",",
+                                            "'", dataset1_aggr$group_stand, "'", ",",
+                                            "'", dataset1_aggr$layer_stand, "'", ",",
+                                            dataset1_aggr$gestational_period_in_days, ",",
+                                            dataset1_aggr$life_expectancy_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_years, ",",
+                                            dataset1_aggr$gestational_age_in_days, ",",
+                                            dataset1_aggr$gestational_age_in_years, ",",
+                                            dataset1_aggr$conc_age_devby_gest_period, ",",
+                                            dataset1_aggr$n_unique_timepoints, ",",
+                                            "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr3 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, layer_stand, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr3.* FROM data_aggr3 WHERE data_aggr3.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr3` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 7. Build data_aggr4: cell-type table
+
+The "aggr4" table can be  used for cross-species comparison of synaptic/spine density trajectories with cell type stratification. Note that "aggr4" is not grouped by brain region, to allow for estimation of cell type-specific trajectories across the neocortex independent of brain region (similar to aggr 3). Further stratification can be performed later on, as needed.
+
+```{r}
+### Create "data_aggr4"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr4;")
+
+#Retrieve data from "data_css1_indiv_model"
+{if (exists("dataset1")) rm(dataset1)
+  dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                         FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                         INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                         INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                         INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                         INNER JOIN stats ON stats.dataset_id = dataset.id
+                         INNER JOIN species ON species.dataset_id = dataset.id
+                         INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                         WHERE data_css1_indiv_model.dataset_id > 0;")
+
+  names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+length(unique(dataset1$dataset_id))
+
+#Recode the data
+{
+  dataset1$study_id <- as.factor (dataset1$study_id)
+  dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+  dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+  dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+  dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+  dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+  dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+  dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+  dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+  dataset1$celltype_stand <- gsub(" ", "_", as.character (dataset1$celltype_stand))
+  dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+  dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+  dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+  dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+  dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+  dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+  dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+  dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+  dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+  dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+  dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create a new data_aggr table
+#dbExecute(con, "DROP TABLE data_aggr4")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr4` (
+          `id` INT NOT NULL AUTO_INCREMENT,
+          `study_id` INT NULL,  
+          `study` VARCHAR(45) NULL,
+          `year_of_publication` INT NULL,
+          `species_short` VARCHAR(45) NULL,
+          `case_nr` VARCHAR(45) NULL,
+          `dataset_id` INT NULL,  
+          `microscope_stand` VARCHAR(45) NULL,
+          `staining_stand` VARCHAR(45) NULL,
+          `group_stand` VARCHAR(45) NULL,
+          `celltype_stand` VARCHAR(45) NULL,
+          `gestational_period_in_days` DOUBLE NULL,
+          `life_expectancy_in_days` DOUBLE NULL,
+          `conceptional_age_in_days` DOUBLE NULL,
+          `conceptional_age_in_years` DOUBLE NULL,
+          `gestational_age_in_days` DOUBLE NULL,
+          `gestational_age_in_years` DOUBLE NULL,
+          `conc_age_devby_gest_period` DOUBLE NULL,
+          `n_unique_timepoints` DOUBLE NULL,
+          `outcome_measure_stand` VARCHAR(45) NULL,
+          `outcome_value_orig` DOUBLE NULL,
+          `outcome_value_stand` DOUBLE NULL,
+          PRIMARY KEY (`id`));")
+
+#Create aggregate (does not average the data since "case_nr" (which takes a unique value for each data row of a given study), is included in the grouping)
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, celltype_stand, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                                            mean (., na.rm = T)))
+
+}
+
+ncol(dataset1_aggr)
+nrow(dataset1_aggr)
+colnames(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$study_id, ",",
+                                            "'", dataset1_aggr$study, "'", ",",
+                                            dataset1_aggr$year_of_publication, ",",
+                                            "'", dataset1_aggr$species_short, "'", ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            "'", dataset1_aggr$dataset_id, "'", ",",
+                                            "'", dataset1_aggr$microscope_stand, "'", ",",
+                                            "'", dataset1_aggr$staining_stand, "'", ",",
+                                            "'", dataset1_aggr$group_stand, "'", ",",
+                                            "'", dataset1_aggr$celltype_stand, "'", ",",
+                                            dataset1_aggr$gestational_period_in_days, ",",
+                                            dataset1_aggr$life_expectancy_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_years, ",",
+                                            dataset1_aggr$gestational_age_in_days, ",",
+                                            dataset1_aggr$gestational_age_in_years, ",",
+                                            dataset1_aggr$conc_age_devby_gest_period, ",",
+                                            dataset1_aggr$n_unique_timepoints, ",",
+                                            "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr4 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, celltype_stand,
+gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints,
+outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr4.* FROM data_aggr4 WHERE data_aggr4.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr4` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 8. Build data_aggr5: synapse-shape table
+
+The "aggr5" table can be used for cross-species comparison of synaptic/spine density trajectories with synapse shape stratification. Note that "aggr5" is not grouped by brain region, to allow for estimation of synapse shape-specific trajectories across the neocortex independent of brain region. Further stratification can be performed later on, as needed.
+
+```{r}
+### Create "data_aggr5"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr5;")
+
+#Retrieve data from "data_css1_indiv_model"
+{if (exists("dataset1")) rm(dataset1)
+  dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                         FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                         INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                         INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                         INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                         INNER JOIN stats ON stats.dataset_id = dataset.id
+                         INNER JOIN species ON species.dataset_id = dataset.id
+                         INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                         WHERE data_css1_indiv_model.dataset_id > 0;")
+
+  names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+#Recode the data
+{
+  dataset1$study_id <- as.factor (dataset1$study_id)
+  dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+  dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+  dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+  dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+  dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+  dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+  dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+  dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+  dataset1$synapse_shape <- gsub(" ", "_", as.character (dataset1$synapse_shape))
+  dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+  dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+  dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+  dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+  dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+  dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+  dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+  dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+  dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+  dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+  dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create a new data_aggr table
+#dbExecute(con, "DROP TABLE data_aggr5")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr5` (
+          `id` INT NOT NULL AUTO_INCREMENT,
+          `study_id` INT NULL,  
+          `study` VARCHAR(45) NULL,
+          `year_of_publication` INT NULL,
+          `species_short` VARCHAR(45) NULL,
+          `case_nr` VARCHAR(45) NULL,
+          `dataset_id` INT NULL,  
+          `microscope_stand` VARCHAR(45) NULL,
+          `staining_stand` VARCHAR(45) NULL,
+          `group_stand` VARCHAR(45) NULL,
+          `synapse_shape` VARCHAR(45) NULL,
+          `gestational_period_in_days` DOUBLE NULL,
+          `life_expectancy_in_days` DOUBLE NULL,
+          `conceptional_age_in_days` DOUBLE NULL,
+          `conceptional_age_in_years` DOUBLE NULL,
+          `gestational_age_in_days` DOUBLE NULL,
+          `gestational_age_in_years` DOUBLE NULL,
+          `conc_age_devby_gest_period` DOUBLE NULL,
+          `n_unique_timepoints` DOUBLE NULL,
+          `outcome_measure_stand` VARCHAR(45) NULL,
+          `outcome_value_orig` DOUBLE NULL,
+          `outcome_value_stand` DOUBLE NULL,
+          PRIMARY KEY (`id`));")
+
+#Create aggregate (does not average the data since "case_nr" (which takes a unique value for each data row of a given study), is included in the grouping)
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, synapse_shape, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                                            mean (., na.rm = T)))
+
+}
+
+ncol(dataset1_aggr)
+nrow(dataset1_aggr)
+colnames(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$study_id, ",",
+                                            "'", dataset1_aggr$study, "'", ",",
+                                            dataset1_aggr$year_of_publication, ",",
+                                            "'", dataset1_aggr$species_short, "'", ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            "'", dataset1_aggr$dataset_id, "'", ",",
+                                            "'", dataset1_aggr$microscope_stand, "'", ",",
+                                            "'", dataset1_aggr$staining_stand, "'", ",",
+                                            "'", dataset1_aggr$group_stand, "'", ",",
+                                            "'", dataset1_aggr$synapse_shape, "'", ",",
+                                            dataset1_aggr$gestational_period_in_days, ",",
+                                            dataset1_aggr$life_expectancy_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_years, ",",
+                                            dataset1_aggr$gestational_age_in_days, ",",
+                                            dataset1_aggr$gestational_age_in_years, ",",
+                                            dataset1_aggr$conc_age_devby_gest_period, ",",
+                                            dataset1_aggr$n_unique_timepoints, ",",
+                                            "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr5 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, synapse_shape,
+gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints,
+outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr5.* FROM data_aggr5 WHERE data_aggr5.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr5` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 9. Build data_aggr6: synapse-location table
+
+The "aggr6" table can be used for cross-species comparison of synaptic/spine density trajectories with synapse location stratification. Note that "aggr6" is not grouped by brain region, to allow for estimation of synapse location-specific trajectories across the neocortex independent of brain region. Further stratification can be performed later on, as needed.
+
+```{r}
+### Create "data_aggr6"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr6;")
+
+#Retrieve data from "data_css1_indiv_model"
+{if (exists("dataset1")) rm(dataset1)
+  dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                         FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                         INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                         INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                         INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                         INNER JOIN stats ON stats.dataset_id = dataset.id
+                         INNER JOIN species ON species.dataset_id = dataset.id
+                         INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                         WHERE data_css1_indiv_model.dataset_id > 0;")
+
+  names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+length(unique(dataset1$dataset_id))
+
+#Recode the data
+{
+  dataset1$study_id <- as.factor (dataset1$study_id)
+  dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+  dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+  dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+  dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+  dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+  dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+  dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+  dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+  dataset1$synapse_location <- gsub(" ", "_", as.character (dataset1$synapse_location))
+  dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+  dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+  dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+  dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+  dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+  dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+  dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+  dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+  dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+  dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+  dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create a new data_aggr table
+#dbExecute(con, "DROP TABLE data_aggr6")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr6` (
+          `id` INT NOT NULL AUTO_INCREMENT,
+          `study_id` INT NULL,  
+          `study` VARCHAR(45) NULL,
+          `year_of_publication` INT NULL,
+          `species_short` VARCHAR(45) NULL,
+          `case_nr` VARCHAR(45) NULL,
+          `dataset_id` INT NULL,  
+          `microscope_stand` VARCHAR(45) NULL,
+          `staining_stand` VARCHAR(45) NULL,
+          `group_stand` VARCHAR(45) NULL,
+          `synapse_location` VARCHAR(45) NULL,
+          `gestational_period_in_days` DOUBLE NULL,
+          `life_expectancy_in_days` DOUBLE NULL,
+          `conceptional_age_in_days` DOUBLE NULL,
+          `conceptional_age_in_years` DOUBLE NULL,
+          `gestational_age_in_days` DOUBLE NULL,
+          `gestational_age_in_years` DOUBLE NULL,
+          `conc_age_devby_gest_period` DOUBLE NULL,
+          `n_unique_timepoints` DOUBLE NULL,
+          `outcome_measure_stand` VARCHAR(45) NULL,
+          `outcome_value_orig` DOUBLE NULL,
+          `outcome_value_stand` DOUBLE NULL,
+          PRIMARY KEY (`id`));")
+
+#Create aggregate (does not average the data since "case_nr" (which takes a unique value for each data row of a given study), is included in the grouping)
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, synapse_location, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                                            mean (., na.rm = T)))
+
+}
+
+ncol(dataset1_aggr)
+nrow(dataset1_aggr)
+colnames(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$study_id, ",",
+                                            "'", dataset1_aggr$study, "'", ",",
+                                            dataset1_aggr$year_of_publication, ",",
+                                            "'", dataset1_aggr$species_short, "'", ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            "'", dataset1_aggr$dataset_id, "'", ",",
+                                            "'", dataset1_aggr$microscope_stand, "'", ",",
+                                            "'", dataset1_aggr$staining_stand, "'", ",",
+                                            "'", dataset1_aggr$group_stand, "'", ",",
+                                            "'", dataset1_aggr$synapse_location, "'", ",",
+                                            dataset1_aggr$gestational_period_in_days, ",",
+                                            dataset1_aggr$life_expectancy_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_years, ",",
+                                            dataset1_aggr$gestational_age_in_days, ",",
+                                            dataset1_aggr$gestational_age_in_years, ",",
+                                            dataset1_aggr$conc_age_devby_gest_period, ",",
+                                            dataset1_aggr$n_unique_timepoints, ",",
+                                            "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr6 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, synapse_location, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr6.* FROM data_aggr6 WHERE data_aggr6.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr6` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 10. Build data_aggr7: spine-location table
+
+The "aggr7" table can be used for cross-species comparison of synaptic/spine density trajectories with spine location stratification. Note that "aggr7" is not grouped by brain region, to allow for estimation of spine location-specific trajectories across the neocortex independent of brain region. Further stratification can be performed later on, as needed.
+
+```{r}
+### Create "data_aggr7"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr7;")
+
+#Retrieve data from "data_css1_indiv_model"
+{if (exists("dataset1")) rm(dataset1)
+  dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                         FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                         INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                         INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                         INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                         INNER JOIN stats ON stats.dataset_id = dataset.id
+                         INNER JOIN species ON species.dataset_id = dataset.id
+                         INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                         WHERE data_css1_indiv_model.dataset_id > 0;")
+
+  names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+length(unique(dataset1$dataset_id))
+
+#Recode the data
+{
+  dataset1$study_id <- as.factor (dataset1$study_id)
+  dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+  dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+  dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+  dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+  dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+  dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+  dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+  dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+  dataset1$spine_location <- gsub(" ", "_", as.character (dataset1$spine_location))
+  dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+  dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+  dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+  dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+  dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+  dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+  dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+  dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+  dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+  dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+  dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create a new data_aggr table
+#dbExecute(con, "DROP TABLE data_aggr7")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr7` (
+          `id` INT NOT NULL AUTO_INCREMENT,
+          `study_id` INT NULL,  
+          `study` VARCHAR(45) NULL,
+          `year_of_publication` INT NULL,
+          `species_short` VARCHAR(45) NULL,
+          `case_nr` VARCHAR(45) NULL,
+          `dataset_id` INT NULL,  
+          `microscope_stand` VARCHAR(45) NULL,
+          `staining_stand` VARCHAR(45) NULL,
+          `group_stand` VARCHAR(45) NULL,
+          `spine_location` VARCHAR(45) NULL,
+          `gestational_period_in_days` DOUBLE NULL,
+          `life_expectancy_in_days` DOUBLE NULL,
+          `conceptional_age_in_days` DOUBLE NULL,
+          `conceptional_age_in_years` DOUBLE NULL,
+          `gestational_age_in_days` DOUBLE NULL,
+          `gestational_age_in_years` DOUBLE NULL,
+          `conc_age_devby_gest_period` DOUBLE NULL,
+          `n_unique_timepoints` DOUBLE NULL,
+          `outcome_measure_stand` VARCHAR(45) NULL,
+          `outcome_value_orig` DOUBLE NULL,
+          `outcome_value_stand` DOUBLE NULL,
+          PRIMARY KEY (`id`));")
+
+#Create aggregate (does not average the data since "case_nr" (which takes a unique value for each data row of a given study), is included in the grouping)
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, spine_location, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                                            mean (., na.rm = T)))
+
+}
+
+ncol(dataset1_aggr)
+nrow(dataset1_aggr)
+colnames(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$study_id, ",",
+                                            "'", dataset1_aggr$study, "'", ",",
+                                            dataset1_aggr$year_of_publication, ",",
+                                            "'", dataset1_aggr$species_short, "'", ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            "'", dataset1_aggr$dataset_id, "'", ",",
+                                            "'", dataset1_aggr$microscope_stand, "'", ",",
+                                            "'", dataset1_aggr$staining_stand, "'", ",",
+                                            "'", dataset1_aggr$group_stand, "'", ",",
+                                            "'", dataset1_aggr$spine_location, "'", ",",
+                                            dataset1_aggr$gestational_period_in_days, ",",
+                                            dataset1_aggr$life_expectancy_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_years, ",",
+                                            dataset1_aggr$gestational_age_in_days, ",",
+                                            dataset1_aggr$gestational_age_in_years, ",",
+                                            dataset1_aggr$conc_age_devby_gest_period, ",",
+                                            dataset1_aggr$n_unique_timepoints, ",",
+                                            "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr7 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, spine_location, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints, outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr7.* FROM data_aggr7 WHERE data_aggr7.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr7` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 11. Build data_aggr8: comprehensive dataset-level analysis table
+
+The data_aggr8 table retains comprehensive biological and technical metadata and dataset IDs for dataset-level trajectory alignment, normalization, quality control, and downstream analyses.
+
+```{r}
+### Create "data_aggr8"
+
+dbExecute(con, "DROP TABLE IF EXISTS synapse.data_aggr8;")
+
+#Retrieve data from "data_css1_indiv_model"
+
+{if (exists("dataset1")) rm(dataset1)
+  dataset1 <- dbGetQuery(con, "SELECT study.*, dataset.*, `groups`.*, microscope.*, anatomy.*, stats.*, species.*, data_css1_indiv_model.*
+                         FROM study INNER JOIN dataset ON study.id = dataset.study_id
+                         INNER JOIN `groups` ON `groups`.dataset_id = dataset.id
+                         INNER JOIN microscope ON microscope.dataset_id = dataset.id
+                         INNER JOIN anatomy ON anatomy.dataset_id = dataset.id
+                         INNER JOIN stats ON stats.dataset_id = dataset.id
+                         INNER JOIN species ON species.dataset_id = dataset.id
+                         INNER JOIN data_css1_indiv_model ON data_css1_indiv_model.dataset_id = dataset.id
+                         WHERE data_css1_indiv_model.dataset_id > 0;")
+
+  names(dataset1) <- make.unique(names(dataset1), sep = "_")
+
+  nrow(dataset1)
+  colnames(dataset1)
+}
+
+length(unique(dataset1$dataset_id))
+
+#Recode the data
+{
+  dataset1$study_id <- as.factor (dataset1$study_id)
+  dataset1$study <- gsub(" ", "_", as.character(paste0(dataset1$first_author, ",", dataset1$year_of_publication)))
+  dataset1$year_of_publication <- as.numeric (dataset1$year_of_publication)
+  dataset1$species_short <- gsub(" ", "_", as.character (dataset1$species_short))
+  dataset1$case_nr <- gsub(" ", "_", as.character (dataset1$case_nr))
+  dataset1$dataset_id <- as.factor (dataset1$dataset_id)
+  dataset1$microscope_stand <- gsub(" ", "_", as.character (dataset1$microscope_stand))
+  dataset1$staining_stand <- gsub(" ", "_", as.character (dataset1$staining_stand))
+  dataset1$group_stand <- gsub(" ", "_", as.character (dataset1$group_stand))
+  dataset1$brainregion_stand <- gsub(" ", "_", as.character (dataset1$brainregion_stand))
+  dataset1$layer_stand <- gsub(" ", "_", as.character (dataset1$layer_stand))
+  dataset1$celltype_stand <- gsub(" ", "_", as.character (dataset1$celltype_stand))
+  dataset1$synapse_shape <- gsub(" ", "_", as.character (dataset1$synapse_shape))
+  dataset1$synapse_location <- gsub(" ", "_", as.character (dataset1$synapse_location))
+  dataset1$neuropil_tissue <- gsub(" ", "_", as.character (dataset1$neuropil_tissue))
+  dataset1$spine_location <- gsub(" ", "_", as.character (dataset1$spine_location))
+  dataset1$gestational_period_in_days <- as.numeric (dataset1$gestational_period_in_days)
+  dataset1$life_expectancy_in_days <- as.numeric (dataset1$life_expectancy_in_days)
+  dataset1$conceptional_age_in_days <- as.numeric (dataset1$conceptional_age_in_days)
+  dataset1$conceptional_age_in_years <- as.numeric (dataset1$conceptional_age_in_years)
+  dataset1$gestational_age_in_days <- as.numeric (dataset1$gestational_age_in_days)
+  dataset1$gestational_age_in_years <- as.numeric (dataset1$gestational_age_in_years)
+  dataset1$conc_age_devby_gest_period <- as.numeric (dataset1$conc_age_devby_gest_period)
+  dataset1$n_unique_timepoints <- as.numeric (dataset1$n_unique_timepoints)
+  dataset1$outcome_measure_stand <- gsub(" ", "_", as.character (dataset1$outcome_measure_stand))
+  dataset1$outcome_value_orig <- as.numeric (dataset1$outcome_value_orig)
+  dataset1$outcome_value_stand <- as.numeric (dataset1$outcome_value_stand)
+}
+
+#Create new table data_aggr
+#dbExecute(con, "DROP TABLE data_aggr8")
+dbExecute(con, "CREATE TABLE `synapse`.`data_aggr8` (
+          `id` INT NOT NULL AUTO_INCREMENT,
+          `study_id` INT NULL,  
+          `study` VARCHAR(45) NULL,
+          `year_of_publication` INT NULL,
+          `species_short` VARCHAR(45) NULL,
+          `case_nr` VARCHAR(45) NULL,
+          `dataset_id` INT NULL,  
+          `microscope_stand` VARCHAR(45) NULL,
+          `staining_stand` VARCHAR(45) NULL,
+          `group_stand` VARCHAR(45) NULL,
+          `brainregion_stand` VARCHAR(45) NULL,
+          `layer_stand` VARCHAR(45) NULL,
+          `celltype_stand` VARCHAR(45) NULL,
+          `synapse_shape` VARCHAR(45) NULL,
+          `synapse_location` VARCHAR(45) NULL,
+          `neuropil_tissue` VARCHAR(45) NULL,
+          `spine_location` VARCHAR(45) NULL,
+          `gestational_period_in_days` DOUBLE NULL,
+          `life_expectancy_in_days` DOUBLE NULL,
+          `conceptional_age_in_days` DOUBLE NULL,
+          `conceptional_age_in_years` DOUBLE NULL,
+          `gestational_age_in_days` DOUBLE NULL,
+          `gestational_age_in_years` DOUBLE NULL,
+          `conc_age_devby_gest_period` DOUBLE NULL,
+          `n_unique_timepoints` DOUBLE NULL,
+          `outcome_measure_stand` VARCHAR(45) NULL,
+          `outcome_value_orig` DOUBLE NULL,
+          `outcome_value_stand` DOUBLE NULL,
+          PRIMARY KEY (`id`));")
+
+#Create aggregate
+{
+  if (exists("dataset1_aggr")) rm(dataset1_aggr)
+
+  dataset1_aggr <- dataset1 %>% group_by (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, brainregion_stand, layer_stand, celltype_stand, synapse_shape, synapse_location, neuropil_tissue, spine_location, gestational_period_in_days, life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints,
+                                          outcome_measure_stand) %>% summarise_at (c("outcome_value_orig", "outcome_value_stand"), funs(
+                                            mean (., na.rm = T)))
+
+}
+
+ncol(dataset1_aggr)
+nrow(dataset1_aggr)
+colnames(dataset1_aggr)
+
+#Check if "dataset1_aggr" has any NA values. Should return no NAs.
+has_na <- any(is.na(dataset1_aggr))
+if (has_na) {
+  print("The dataframe has NAs.")
+} else {
+  print("The dataframe does not have any NAs.")
+}
+
+#Create mega query
+dataset1_aggr$query <- as.character (paste0("(",
+                                            dataset1_aggr$study_id, ",",
+                                            "'", dataset1_aggr$study, "'", ",",
+                                            dataset1_aggr$year_of_publication, ",",
+                                            "'", dataset1_aggr$species_short, "'", ",",
+                                            "'", dataset1_aggr$case_nr, "'", ",",
+                                            "'", dataset1_aggr$dataset_id, "'", ",",
+                                            "'", dataset1_aggr$microscope_stand, "'", ",",
+                                            "'", dataset1_aggr$staining_stand, "'", ",",
+                                            "'", dataset1_aggr$group_stand, "'", ",",
+                                            "'", dataset1_aggr$brainregion_stand, "'", ",",
+                                            "'", dataset1_aggr$layer_stand, "'", ",",
+                                            "'", dataset1_aggr$celltype_stand, "'", ",",
+                                            "'", dataset1_aggr$synapse_shape, "'", ",",
+                                            "'", dataset1_aggr$synapse_location, "'", ",",
+                                            "'", dataset1_aggr$neuropil_tissue, "'", ",",
+                                            "'", dataset1_aggr$spine_location, "'", ",",
+                                            dataset1_aggr$gestational_period_in_days, ",",
+                                            dataset1_aggr$life_expectancy_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_days, ",",
+                                            dataset1_aggr$conceptional_age_in_years, ",",
+                                            dataset1_aggr$gestational_age_in_days, ",",
+                                            dataset1_aggr$gestational_age_in_years, ",",
+                                            dataset1_aggr$conc_age_devby_gest_period, ",",
+                                            dataset1_aggr$n_unique_timepoints, ",",
+                                            "'", dataset1_aggr$outcome_measure_stand, "'", ",",
+                                            dataset1_aggr$outcome_value_orig, ",",
+                                            dataset1_aggr$outcome_value_stand, ")"))
+
+#Merge all queries
+Values2 <- toString(dataset1_aggr$query)
+
+print("start building query")
+Values2 <- paste(Values2, collapse = "") # vector to string
+Values2 <- gsub("\n", "", Values2, fixed = TRUE)
+Values2 <- gsub(" ", "", Values2, fixed = TRUE)
+I <- "synapse.data_aggr8 (study_id, study, year_of_publication, species_short, case_nr, dataset_id, microscope_stand, staining_stand, group_stand, brainregion_stand, layer_stand, celltype_stand, synapse_shape, synapse_location, neuropil_tissue, spine_location, gestational_period_in_days,
+life_expectancy_in_days, conceptional_age_in_days, conceptional_age_in_years, gestational_age_in_days, 
+gestational_age_in_years, conc_age_devby_gest_period, n_unique_timepoints,
+outcome_measure_stand, outcome_value_orig, outcome_value_stand)"
+I <- gsub("\n", "", I, fixed = TRUE)
+I <- gsub(" ", "", I, fixed = TRUE)
+query <- paste("INSERT INTO" , I, "VALUES ", Values2, ";")
+print("done building query")
+print("start writing")
+#Empty data_css1 table completely
+#dbExecute(con, "DELETE synapse.data_aggr8.* FROM data_aggr8 WHERE data_aggr8.id > 0")
+#Set auto-increment to 1
+#dbExecute(con, "ALTER TABLE `synapse`.`data_aggr8` AUTO_INCREMENT = 1 ;")
+#Write to MySQL
+dbExecute(con, query)
+print("done writing")
+
+```
+
+## 12. Export reconstructed analysis input tables
+```{r}
+if (identical(batch, "batch.true")) {
+  # Export the rebuilt comprehensive analysis table in stable database ID order.
+  data_aggr8_export <- DBI::dbGetQuery(
+    con, "SELECT * FROM data_aggr8 ORDER BY id")
+
+  # Preserve the original experimental group label. Match the standardized group-token convention already used in the aggregation code.
+  group_lookup_export <- DBI::dbGetQuery(
+    con, "SELECT dataset_id, group_orig, group_stand AS group_stand_db FROM `groups` ORDER BY dataset_id")
+  group_lookup_export$group_stand_db <- gsub(
+    " ", "_", as.character(group_lookup_export$group_stand_db), fixed = TRUE)
+  stopifnot(
+    nrow(data_aggr8_export) > 0L,
+    nrow(group_lookup_export) > 0L,
+    !anyNA(group_lookup_export$dataset_id),
+    !anyDuplicated(group_lookup_export$dataset_id)
+  )
+
+  reconstructed <- list(
+    "data_aggr8.csv" = data_aggr8_export,
+    "group_lookup.csv" = group_lookup_export
+  )
+
+  # Save as staged verification outputs, never over the released source files.
+  export_paths <- file.path(reconstruction_export_dir, names(reconstructed))
+  stopifnot(!any(file.exists(export_paths)))
+  for (i in seq_along(reconstructed)) {
+    write.csv(reconstructed[[i]], export_paths[i], row.names = FALSE, na = "")
+  }
+  stopifnot(all(file.exists(export_paths)))
+  print(data.frame(file = names(reconstructed),
+                   n_rows = vapply(reconstructed, nrow, integer(1)),
+                   n_columns = vapply(reconstructed, ncol, integer(1))))
+
+  # If frozen reference files are available, report whether their content matches the reconstructed tables. Any discrepancy requires review; no frozen reference is modified or replaced.
+  frozen_source_dir <- file.path(project_root, "Data", "source")
+  for (nm in names(reconstructed)) {
+    ref_file <- file.path(frozen_source_dir, nm)
+    if (file.exists(ref_file)) {
+      ref <- read.csv(ref_file, stringsAsFactors = FALSE, check.names = FALSE)
+      regenerated <- read.csv(file.path(reconstruction_export_dir, nm),
+                              stringsAsFactors = FALSE, check.names = FALSE)
+      comparison <- all.equal(ref, regenerated, check.attributes = FALSE,
+                              tolerance = 1e-10)
+      message(nm, ": ", if (isTRUE(comparison)) "matches frozen export" else
+        "differs from frozen export; review row/column order and values")
+      if (!isTRUE(comparison)) print(comparison)
+    }
+  }
+
+  writeLines(capture.output(sessionInfo()),
+             file.path(reconstruction_dir, "Reconstruction_sessionInfo.txt"))
+} else {
+  message("Single-dataset testing mode: full analysis exports not generated.")
+}
+```
+
+## 13. Disconnect from the local database
+```{r}
+dbDisconnect(con)
+```
