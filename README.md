@@ -4,7 +4,7 @@ This repository contains the analysis code accompanying Sefik et al., "Scalable 
 
 ## Required data
 
-Place the following input files in their designated locations relative to the project root. The comprehensive frozen analysis table `data_aggr8.csv` supplies both metadata and observation-level data:
+Download `PDC_analysis_inputs.zip` from [Princeton Data Commons](https://doi.org/10.34770/t76s-0k31) and extract it into the repository root, preserving the included `Data/` directory structure. Place the following input files in their designated locations relative to the project root. The comprehensive frozen analysis table `data_aggr8.csv` supplies both metadata and observation-level data:
 
 ```text
 Data/
